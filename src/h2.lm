@@ -116,22 +116,24 @@ export function h2WriteJson200HeaderPtr(dstPtr: ptr, wpos: i64, sid: i64, bodyLe
     return wpos + 38;
 }
 
-// Ultra-fast single-frame inline decoder for common GET requests:
+// Ultra-fast single-frame inline decoder for common GET requests (raw ptr, ZERO bounds checks!).
 // Matches 0x82 (:method: GET), 0x86 (:scheme: http), 0x04 <len> <path...>
 // Returns true on fast-path hit, writing [1, uOff, uLen, pLen, 0, 0] into meta.
-export function h2TryDecodeFastGet(src: readonly u8[], off: i64, end: i64, meta: i64[]): bool {
+export function h2TryDecodeFastGetPtr(srcPtr: ptr, off: i64, end: i64, meta: i64[]): bool {
     if (off + 5 > end) { return false; }
-    const b0 = src[off] as i64;
-    const b1 = src[off + 1] as i64;
-    const b2 = src[off + 2] as i64;
-    if (b0 == 0x82 && b1 == 0x86 && b2 == 0x04) {
-        const vb = src[off + 3] as i64;
+    let hdr = 0;
+    unsafe { hdr = memRead32(srcPtr + off); }
+    // LE for 0x82, 0x86, 0x04, <len>
+    if ((hdr & 0x00FFFFFF) == 0x00048682) {
+        const vb = (hdr >> 24) & 0xFF;
         if ((vb & 128) == 0) {
             const pOff = off + 4;
             if (pOff + vb <= end) {
                 let pLen = vb;
                 for (const i of 0..vb) {
-                    if (src[pOff + i] == 63) { pLen = i; break; }
+                    let b = 0;
+                    unsafe { b = memRead8(srcPtr + pOff + i); }
+                    if (b == 63) { pLen = i; break; }
                 }
                 meta[0] = 1;
                 meta[1] = pOff;
@@ -144,6 +146,12 @@ export function h2TryDecodeFastGet(src: readonly u8[], off: i64, end: i64, meta:
         }
     }
     return false;
+}
+
+export function h2TryDecodeFastGet(src: readonly u8[], off: i64, end: i64, meta: i64[]): bool {
+    let p: ptr = 0 as ptr;
+    unsafe { p = addrOf(src[0]); }
+    return h2TryDecodeFastGetPtr(p, off, end, meta);
 }
 
 // Zero-allocation HPACK request decoder!

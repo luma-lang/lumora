@@ -16,6 +16,69 @@ export function quicEncodeVarint(dst: u8[], off: i64, val: i64): i64 {
     return off + 4;
 }
 
+// Mirror 11-byte QUIC v1 Short Header directly via raw pointers (0 bounds checks!).
+export function h3BeginDatagramPtr(rPtr: ptr, rOff: i64, wPtr: ptr, wOff: i64): i64 {
+    unsafe {
+        memWrite(wPtr + wOff, memRead(rPtr + rOff));
+        memWrite32(wPtr + wOff + 7, memRead32(rPtr + rOff + 7));
+    }
+    return wOff + 11;
+}
+
+// Decode a single QUIC H3 HEADERS/QPACK frame payload via raw pointer (0 bounds checks!).
+export function h3DecodeQpackHeadersPtr(rPtr: ptr, hp: i64, hEnd: i64, meta: i64[]): bool {
+    if (hp + 2 > hEnd) { return false; }
+    let mCode = 1; // GET
+    let uOff = 0;
+    let uLen = 0;
+    let qp = hp + 2;
+    while (qp < hEnd) {
+        let qb = 0;
+        unsafe { qb = memRead8(rPtr + qp); }
+        if ((qb & 192) == 192) {
+            const idx = qb & 63;
+            qp += 1;
+            if (idx == 17) { mCode = 1; }
+            else if (idx == 20) { mCode = 2; }
+            else if (idx == 21) { mCode = 3; }
+            else if (idx == 16) { mCode = 5; }
+            else if (idx == 1) { uOff = qp - 1; uLen = 0; }
+        } else if (qb == 81) {
+            qp += 1;
+            if (qp >= hEnd) { break; }
+            let vb = 0;
+            unsafe { vb = memRead8(rPtr + qp); }
+            const vlen = vb & 127;
+            qp += 1;
+            if (qp + vlen > hEnd) { break; }
+            uOff = qp;
+            uLen = vlen;
+            qp += vlen;
+        } else if ((qb & 240) == 80) {
+            qp += 1;
+            if (qp >= hEnd) { break; }
+            let vb = 0;
+            unsafe { vb = memRead8(rPtr + qp); }
+            qp += 1 + (vb & 127);
+        } else {
+            qp += 1;
+        }
+    }
+    let pLen = uLen;
+    if (uLen > 0) {
+        for (const i of 0..uLen) {
+            let b = 0;
+            unsafe { b = memRead8(rPtr + uOff + i); }
+            if (b == 63) { pLen = i; break; }
+        }
+    }
+    meta[0] = mCode;
+    meta[1] = uOff;
+    meta[2] = uLen;
+    meta[3] = pLen;
+    return true;
+}
+
 // Mirror 11-byte QUIC v1 Short Header at arbitrary offsets (for batch udpRecvBatch/udpSendBatch).
 export function h3BeginDatagramAt(rbuf: readonly u8[], rOff: i64, wbuf: u8[], wOff: i64): i64 {
     net.writeU64BE(wbuf, wOff,     net.readU64BE(rbuf, rOff));
