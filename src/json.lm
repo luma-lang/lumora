@@ -1,4 +1,4 @@
-// std/lumora/src/json.lm — Lightweight, zero-dependency JSON escaping, validation & extraction.
+// lumora/src/json.lm — Zero-allocation JSON escaping, validation & fast raw-byte extraction.
 
 export function jsonEscape(s: str): str {
     const n = s.len();
@@ -39,8 +39,6 @@ function skipWs(s: str, pos: i64): i64 {
     return i;
 }
 
-// Advance past a JSON string literal starting at the opening '"' (pos).
-// Returns index right after the closing '"', or -1 if unterminated.
 function skipJsonString(s: str, pos: i64): i64 {
     const n = s.len();
     if (pos >= n || s[pos] != 34) { return -1; }
@@ -57,12 +55,23 @@ function skipJsonString(s: str, pos: i64): i64 {
     return -1;
 }
 
-// Decode a JSON string literal starting at the opening '"' (pos).
 function readJsonString(s: str, pos: i64): str? {
     const n = s.len();
     if (pos >= n || s[pos] != 34) { return null; }
-    let sb = StringBuilder.new();
     let i = pos + 1;
+    let hasEsc = false;
+    while (i < n) {
+        const b = s[i];
+        if (b == 34) {
+            if (!hasEsc) { return s.slice(pos + 1, i); }
+            break;
+        }
+        if (b == 92) { hasEsc = true; i += 2; continue; }
+        i += 1;
+    }
+    if (!hasEsc) { return null; }
+    let sb = StringBuilder.new();
+    i = pos + 1;
     while (i < n) {
         const b = s[i];
         if (b == 34) { return sb.toString(); }
@@ -87,7 +96,6 @@ function readJsonString(s: str, pos: i64): str? {
     return null;
 }
 
-// Skip any JSON value starting at pos; returns index right after value, or -1 on error.
 function skipJsonValue(s: str, pos: i64): i64 {
     const n = s.len();
     let i = skipWs(s, pos);
@@ -120,7 +128,6 @@ function skipJsonValue(s: str, pos: i64): i64 {
     return i;
 }
 
-// Validate basic JSON object or array structure (balanced delimiters & valid string quotes).
 export function jsonValidate(raw: str): bool {
     const n = raw.len();
     let i = skipWs(raw, 0);
@@ -129,12 +136,81 @@ export function jsonValidate(raw: str): bool {
     if (first != 123 && first != 91) { return false; }
     const end = skipJsonValue(raw, i);
     if (end < 0) { return false; }
-    const tail = skipWs(raw, end);
-    return tail == n;
+    return skipWs(raw, end) == n;
 }
 
-// Find the value start offset for a top-level key in a JSON object `{ ... }`.
-// Returns -1 if not found.
+// Validate JSON directly from raw byte pointer (zero allocation).
+export function jsonValidatePtr(p: ptr, n: i64): bool {
+    let i = 0;
+    while (i < n) {
+        let b = 0;
+        unsafe { b = memRead8(p + i); }
+        if (b != 32 && b != 9 && b != 10 && b != 13) { break; }
+        i += 1;
+    }
+    if (i >= n) { return false; }
+    let first = 0;
+    unsafe { first = memRead8(p + i); }
+    if (first != 123 && first != 91) { return false; }
+    let depth = 0;
+    while (i < n) {
+        let c = 0;
+        unsafe { c = memRead8(p + i); }
+        if (c == 34) {
+            i += 1;
+            let closed = false;
+            while (i < n) {
+                let sc = 0;
+                unsafe { sc = memRead8(p + i); }
+                if (sc == 92) { i += 2; continue; }
+                if (sc == 34) { i += 1; closed = true; break; }
+                i += 1;
+            }
+            if (!closed) { return false; }
+            continue;
+        }
+        if (c == 123 || c == 91) { depth += 1; }
+        else if (c == 125 || c == 93) {
+            depth -= 1;
+            if (depth == 0) {
+                i += 1;
+                break;
+            }
+        }
+        i += 1;
+    }
+    if (depth != 0) { return false; }
+    while (i < n) {
+        let b = 0;
+        unsafe { b = memRead8(p + i); }
+        if (b != 32 && b != 9 && b != 10 && b != 13) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// Zero-allocation key comparison: compares raw[kStart..kEnd] against `key` without StringBuilder!
+function rawKeyEquals(raw: str, kStart: i64, kEnd: i64, key: str): bool {
+    const kLen = key.len();
+    if (kEnd - kStart == kLen) {
+        let same = true;
+        let hasEsc = false;
+        for (const j of 0..kLen) {
+            const b = raw[kStart + j];
+            if (b == 92) { hasEsc = true; break; }
+            if (b != key[j]) { same = false; break; }
+        }
+        if (!hasEsc) { return same; }
+    } else {
+        let hasEsc = false;
+        for (const j of kStart..kEnd) {
+            if (raw[j] == 92) { hasEsc = true; break; }
+        }
+        if (!hasEsc) { return false; }
+    }
+    return (readJsonString(raw, kStart - 1) ?? "") == key;
+}
+
 function findFieldValPos(raw: str, key: str): i64 {
     const n = raw.len();
     let i = skipWs(raw, 0);
@@ -143,22 +219,233 @@ function findFieldValPos(raw: str, key: str): i64 {
     while (i < n) {
         i = skipWs(raw, i);
         if (i >= n || raw[i] == 125) { return -1; }
-        if (raw[i] == 44) {
-            i += 1;
-            continue;
-        }
+        if (raw[i] == 44) { i += 1; continue; }
         if (raw[i] != 34) { return -1; }
-        const kEnd = skipJsonString(raw, i);
-        if (kEnd < 0) { return -1; }
-        const curKey = readJsonString(raw, i) ?? "";
-        i = skipWs(raw, kEnd);
+        const kStart = i + 1;
+        const kEndPlus = skipJsonString(raw, i);
+        if (kEndPlus < 0) { return -1; }
+        const kEnd = kEndPlus - 1;
+        i = skipWs(raw, kEndPlus);
         if (i >= n || raw[i] != 58) { return -1; }
         i = skipWs(raw, i + 1);
-        if (curKey == key) { return i; }
+        if (rawKeyEquals(raw, kStart, kEnd, key)) { return i; }
         i = skipJsonValue(raw, i);
         if (i < 0) { return -1; }
     }
     return -1;
+}
+
+// Fast raw-pointer integer field extraction (zero allocation, used by Collection indexing).
+export function jsonPtrGetInt(p: ptr, n: i64, key: str): i64? {
+    const kLen = key.len();
+    let i = 0;
+    while (i < n) {
+        let b = 0;
+        unsafe { b = memRead8(p + i); }
+        if (b != 32 && b != 9 && b != 10 && b != 13) { break; }
+        i += 1;
+    }
+    if (i >= n) { return null; }
+    let b0 = 0;
+    unsafe { b0 = memRead8(p + i); }
+    if (b0 != 123) { return null; }
+    i += 1;
+    while (i < n) {
+        let c = 0;
+        while (i < n) {
+            unsafe { c = memRead8(p + i); }
+            if (c != 32 && c != 9 && c != 10 && c != 13 && c != 44) { break; }
+            i += 1;
+        }
+        if (i >= n || c == 125) { return null; }
+        if (c != 34) { return null; }
+        const kStart = i + 1;
+        i = kStart;
+        while (i < n) {
+            unsafe { c = memRead8(p + i); }
+            if (c == 92) { i += 2; continue; }
+            if (c == 34) { break; }
+            i += 1;
+        }
+        const kEnd = i;
+        i += 1;
+        while (i < n) {
+            unsafe { c = memRead8(p + i); }
+            if (c != 32 && c != 9 && c != 10 && c != 13) { break; }
+            i += 1;
+        }
+        if (i >= n || c != 58) { return null; }
+        i += 1;
+        while (i < n) {
+            unsafe { c = memRead8(p + i); }
+            if (c != 32 && c != 9 && c != 10 && c != 13) { break; }
+            i += 1;
+        }
+        let matched = false;
+        if (kEnd - kStart == kLen) {
+            matched = true;
+            for (const j of 0..kLen) {
+                let kb = 0;
+                unsafe { kb = memRead8(p + kStart + j); }
+                if (kb != (key[j] as i64)) { matched = false; break; }
+            }
+        }
+        if (matched) {
+            let neg = false;
+            unsafe { c = memRead8(p + i); }
+            if (c == 45) { neg = true; i += 1; }
+            let val = 0;
+            let digits = 0;
+            while (i < n) {
+                unsafe { c = memRead8(p + i); }
+                const d = c - 48;
+                if (d < 0 || d > 9) { break; }
+                val = val * 10 + d;
+                digits += 1;
+                i += 1;
+            }
+            if (digits == 0) { return null; }
+            if (neg) { return -val; }
+            return val;
+        }
+        // Skip value
+        unsafe { c = memRead8(p + i); }
+        if (c == 34) {
+            i += 1;
+            while (i < n) {
+                unsafe { c = memRead8(p + i); }
+                if (c == 92) { i += 2; continue; }
+                if (c == 34) { i += 1; break; }
+                i += 1;
+            }
+        } else if (c == 123 || c == 91) {
+            let depth = 0;
+            while (i < n) {
+                unsafe { c = memRead8(p + i); }
+                if (c == 34) {
+                    i += 1;
+                    while (i < n) {
+                        unsafe { c = memRead8(p + i); }
+                        if (c == 92) { i += 2; continue; }
+                        if (c == 34) { i += 1; break; }
+                        i += 1;
+                    }
+                    continue;
+                }
+                if (c == 123 || c == 91) { depth += 1; }
+                else if (c == 125 || c == 93) {
+                    depth -= 1;
+                    if (depth == 0) { i += 1; break; }
+                }
+                i += 1;
+            }
+        } else {
+            while (i < n) {
+                unsafe { c = memRead8(p + i); }
+                if (c == 44 || c == 125 || c == 93 || c == 32 || c == 9 || c == 10 || c == 13) { break; }
+                i += 1;
+            }
+        }
+    }
+    return null;
+}
+
+// Fast raw-pointer string field match (zero allocation, used by Collection.findByStr).
+export function jsonPtrMatchStr(p: ptr, n: i64, key: str, target: str): bool {
+    const kLen = key.len();
+    const tLen = target.len();
+    let i = 0;
+    while (i < n) {
+        let b = 0;
+        unsafe { b = memRead8(p + i); }
+        if (b != 32 && b != 9 && b != 10 && b != 13) { break; }
+        i += 1;
+    }
+    if (i >= n) { return false; }
+    let c = 0;
+    unsafe { c = memRead8(p + i); }
+    if (c != 123) { return false; }
+    i += 1;
+    while (i < n) {
+        while (i < n) {
+            unsafe { c = memRead8(p + i); }
+            if (c != 32 && c != 9 && c != 10 && c != 13 && c != 44) { break; }
+            i += 1;
+        }
+        if (i >= n || c == 125) { return false; }
+        if (c != 34) { return false; }
+        const kStart = i + 1;
+        i = kStart;
+        while (i < n) {
+            unsafe { c = memRead8(p + i); }
+            if (c == 92) { i += 2; continue; }
+            if (c == 34) { break; }
+            i += 1;
+        }
+        const kEnd = i;
+        i += 1;
+        while (i < n) {
+            unsafe { c = memRead8(p + i); }
+            if (c != 32 && c != 9 && c != 10 && c != 13) { break; }
+            i += 1;
+        }
+        if (i >= n || c != 58) { return false; }
+        i += 1;
+        while (i < n) {
+            unsafe { c = memRead8(p + i); }
+            if (c != 32 && c != 9 && c != 10 && c != 13) { break; }
+            i += 1;
+        }
+        let matched = false;
+        if (kEnd - kStart == kLen) {
+            matched = true;
+            for (const j of 0..kLen) {
+                let kb = 0;
+                unsafe { kb = memRead8(p + kStart + j); }
+                if (kb != (key[j] as i64)) { matched = false; break; }
+            }
+        }
+        if (matched) {
+            unsafe { c = memRead8(p + i); }
+            if (c != 34) { return false; }
+            const vStart = i + 1;
+            i = vStart;
+            let hasEsc = false;
+            while (i < n) {
+                unsafe { c = memRead8(p + i); }
+                if (c == 92) { hasEsc = true; i += 2; continue; }
+                if (c == 34) { break; }
+                i += 1;
+            }
+            if (!hasEsc) {
+                if (i - vStart != tLen) { return false; }
+                for (const j of 0..tLen) {
+                    let vb = 0;
+                    unsafe { vb = memRead8(p + vStart + j); }
+                    if (vb != (target[j] as i64)) { return false; }
+                }
+                return true;
+            }
+            return false;
+        }
+        unsafe { c = memRead8(p + i); }
+        if (c == 34) {
+            i += 1;
+            while (i < n) {
+                unsafe { c = memRead8(p + i); }
+                if (c == 92) { i += 2; continue; }
+                if (c == 34) { i += 1; break; }
+                i += 1;
+            }
+        } else {
+            while (i < n) {
+                unsafe { c = memRead8(p + i); }
+                if (c == 44 || c == 125 || c == 93 || c == 32 || c == 9 || c == 10 || c == 13) { break; }
+                i += 1;
+            }
+        }
+    }
+    return false;
 }
 
 export function jsonHasKey(raw: str, key: str): bool {
@@ -178,10 +465,7 @@ export function jsonGetInt(raw: str, key: str): i64? {
     let i = pos;
     const n = raw.len();
     let neg = false;
-    if (raw[i] == 45) {
-        neg = true;
-        i += 1;
-    }
+    if (raw[i] == 45) { neg = true; i += 1; }
     if (i >= n) { return null; }
     let val = 0;
     let digits = 0;

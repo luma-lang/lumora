@@ -1,0 +1,157 @@
+// lumora/src/h3.lm — RFC 9114 HTTP/3 + RFC 9204 QPACK + RFC 9000 QUIC v1 UDP framing for Lumora.
+// Note: cleartext QUIC packet framing (no TLS 1.3 handshake) dispatching real requests through Lumora.
+import * as net from "net";
+import { memCopyRaw } from "./router";
+
+export function quicEncodeVarint(dst: u8[], off: i64, val: i64): i64 {
+    if (val < 64) {
+        dst[off] = val as u8;
+        return off + 1;
+    } else if (val < 16384) {
+        dst[off] = (64 | ((val >> 8) & 63)) as u8;
+        dst[off + 1] = (val & 255) as u8;
+        return off + 2;
+    }
+    net.writeU32BE(dst, off, 0x80000000 | (val & 0x3FFFFFFF));
+    return off + 4;
+}
+
+// Mirror 11-byte QUIC v1 Short Header at arbitrary offsets (for batch udpRecvBatch/udpSendBatch).
+export function h3BeginDatagramAt(rbuf: readonly u8[], rOff: i64, wbuf: u8[], wOff: i64): i64 {
+    net.writeU64BE(wbuf, wOff,     net.readU64BE(rbuf, rOff));
+    net.writeU32BE(wbuf, wOff + 7, net.readU32BE(rbuf, rOff + 7));
+    return wOff + 11;
+}
+
+// Direct raw-pointer HTTP/3 200 OK STREAM+HEADERS+DATA header writer (for direct-wbuf fast path).
+export function h3WriteJson200HeaderPtr(dstPtr: ptr, wp0: i64, sid: i64, bodyLen: i64): i64 {
+    let dHdr = 2;
+    if (bodyLen >= 64) { dHdr = 3; }
+    const payloadLen = 5 + dHdr + bodyLen;
+    let wp = wp0;
+    unsafe {
+        memWrite8(dstPtr + wp, 11); wp += 1; // QUIC STREAM | LEN | FIN
+        if (sid < 64) { memWrite8(dstPtr + wp, sid); wp += 1; }
+        else {
+            memWrite8(dstPtr + wp, 64 | ((sid >> 8) & 63));
+            memWrite8(dstPtr + wp + 1, sid & 255);
+            wp += 2;
+        }
+        if (payloadLen < 64) { memWrite8(dstPtr + wp, payloadLen); wp += 1; }
+        else {
+            memWrite8(dstPtr + wp, 64 | ((payloadLen >> 8) & 63));
+            memWrite8(dstPtr + wp + 1, payloadLen & 255);
+            wp += 2;
+        }
+        // H3 HEADERS (type=1, len=3, prefix=00 00, :status 200 = 0xD9) + H3 DATA (type=0)
+        memWrite32(dstPtr + wp, 0x00000301);
+        memWrite8(dstPtr + wp + 4, 0xD9);
+        memWrite8(dstPtr + wp + 5, 0);
+        wp += 6;
+        if (bodyLen < 64) { memWrite8(dstPtr + wp, bodyLen); wp += 1; }
+        else {
+            memWrite8(dstPtr + wp, 64 | ((bodyLen >> 8) & 63));
+            memWrite8(dstPtr + wp + 1, bodyLen & 255);
+            wp += 2;
+        }
+    }
+    return wp;
+}
+
+// Mirror 11-byte QUIC v1 Short Header into wbuf[0..11].
+export function h3BeginDatagram(rbuf: readonly u8[], wbuf: u8[]): i64 {
+    net.writeU64BE(wbuf, 0, net.readU64BE(rbuf, 0));
+    net.writeU32BE(wbuf, 7, net.readU32BE(rbuf, 7));
+    return 11;
+}
+
+// Decode a single QUIC H3 HEADERS/QPACK frame payload into meta = [mCode, urlOff, urlLen, pathLen].
+export function h3DecodeQpackHeaders(rbuf: readonly u8[], hp: i64, hEnd: i64, meta: i64[]): bool {
+    if (hp + 2 > hEnd) { return false; }
+    let mCode = 1; // GET
+    let uOff = 0;
+    let uLen = 0;
+    let qp = hp + 2; // skip QPACK required insert count & delta base
+    while (qp < hEnd) {
+        const qb = rbuf[qp] as i64;
+        if ((qb & 192) == 192) {
+            const idx = qb & 63;
+            qp += 1;
+            if (idx == 17) { mCode = 1; }      // :method: GET
+            else if (idx == 20) { mCode = 2; } // :method: POST
+            else if (idx == 21) { mCode = 3; } // :method: PUT
+            else if (idx == 16) { mCode = 5; } // :method: DELETE
+            else if (idx == 1) { uOff = qp - 1; uLen = 0; } // :path: / (sentinel len=0 -> "/")
+        } else if (qb == 81) {
+            // Literal :path (static idx 1, without Huffman)
+            qp += 1;
+            if (qp >= hEnd) { break; }
+            const vb = rbuf[qp] as i64;
+            const vlen = vb & 127;
+            qp += 1;
+            if (qp + vlen > hEnd) { break; }
+            uOff = qp;
+            uLen = vlen;
+            qp += vlen;
+        } else if ((qb & 240) == 80) {
+            // Other literal with static name ref
+            qp += 1;
+            if (qp >= hEnd) { break; }
+            const vlen = (rbuf[qp] as i64) & 127;
+            qp += 1 + vlen;
+        } else {
+            qp += 1;
+        }
+    }
+    let pLen = uLen;
+    if (uLen > 0) {
+        for (const i of 0..uLen) {
+            if (rbuf[uOff + i] == 63) { pLen = i; break; }
+        }
+    }
+    meta[0] = mCode;
+    meta[1] = uOff;
+    meta[2] = uLen;
+    meta[3] = pLen;
+    return true;
+}
+
+// Emit QUIC STREAM | LEN | FIN (0x0B) containing HTTP/3 HEADERS + DATA frames from Lumora ctx.
+export function h3EncodeStreamResponse(wbuf: u8[], wpos: i64, sid: i64, ctx: ptr): i64 {
+    let status = 200;
+    let bodyPtr: ptr = 0 as ptr;
+    let bodyLen = 0;
+    unsafe {
+        status = memRead(ctx);
+        bodyPtr = memRead(ctx + 8) as ptr;
+        bodyLen = memRead(ctx + 16);
+    }
+
+    // QPACK status static index: 25 = 200 (0xD9), 27 = 404 (0xDB), 26 = 400 (0xDA -> literal), 71 = 500 (0xFF 0x08)
+    let stByte = 0xD9; // 200
+    if (status == 404) { stByte = 0xDB; }
+    else if (status == 204) { stByte = 0xDE; }
+
+    let dHdr = 2;
+    if (bodyLen >= 64) { dHdr = 3; }
+    if (bodyLen >= 16384) { dHdr = 5; }
+    const payloadLen = 5 + dHdr + bodyLen;
+
+    let wp = wpos;
+    wbuf[wp] = 11; // QUIC STREAM | LEN | FIN
+    wp = quicEncodeVarint(wbuf, wp + 1, sid);
+    wp = quicEncodeVarint(wbuf, wp, payloadLen);
+    // H3 HEADERS frame (type=1, len=3, QPACK prefix 00 00, status byte)
+    net.writeU32BE(wbuf, wp, 0x01030000);
+    wbuf[wp + 4] = stByte as u8;
+    // H3 DATA frame (type=0, len=bodyLen, body bytes)
+    wbuf[wp + 5] = 0;
+    wp = quicEncodeVarint(wbuf, wp + 6, bodyLen);
+    if (bodyLen > 0) {
+        let dstPtr: ptr = 0 as ptr;
+        unsafe { dstPtr = addrOf(wbuf[0]); }
+        memCopyRaw(dstPtr + wp, bodyPtr, bodyLen);
+        wp += bodyLen;
+    }
+    return wp;
+}

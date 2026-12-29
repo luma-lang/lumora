@@ -1,6 +1,6 @@
-// std/lumora/src/h2.lm — RFC 9113 HTTP/2 (h2c) + RFC 7541 HPACK framing for Lumora.
+// lumora/src/h2.lm — Zero-allocation RFC 9113 HTTP/2 (h2c) + RFC 7541 HPACK engine for Lumora.
 import * as net from "net";
-import { bytesToStr } from "./router";
+import { bytesToStr, memCopyRaw } from "./router";
 
 export function h2IsPreface(buf: readonly u8[], len: i64): bool {
     if (len < 24) { return false; }
@@ -9,19 +9,32 @@ export function h2IsPreface(buf: readonly u8[], len: i64): bool {
         && net.readU64BE(buf, 16) == 0x0D0A534D0D0A0D0A;
 }
 
-// Server initial SETTINGS (27 bytes): HEADER_TABLE_SIZE=0, MAX_CONCURRENT_STREAMS=1024, INITIAL_WINDOW_SIZE=1MB
+// Server initial SETTINGS (27B) + connection WINDOW_UPDATE (+16MB, 13B) = 40B in 5 stores!
 export function h2WriteServerSettings(dst: u8[], off: i64): i64 {
     net.writeU64BE(dst, off,      0x0000120400000000);
     net.writeU64BE(dst, off + 8,  0x0000010000000000);
     net.writeU64BE(dst, off + 16, 0x0300000400000400);
     dst[off + 24] = 16; dst[off + 25] = 0; dst[off + 26] = 0;
-    return off + 27;
+    // Connection-level WINDOW_UPDATE (stream 0, increment = 16711680)
+    net.writeU64BE(dst, off + 27, 0x0000040800000000);
+    dst[off + 35] = 0;
+    net.writeU32BE(dst, off + 36, 0x00FF0000);
+    return off + 40;
 }
 
 export function h2WriteSettingsAck(dst: u8[], off: i64): i64 {
     net.writeU64BE(dst, off, 0x0000000401000000);
     dst[off + 8] = 0;
     return off + 9;
+}
+
+export function h2WriteWindowUpdate(dst: u8[], off: i64, sid: i64, inc: i64): i64 {
+    dst[off] = 0; dst[off + 1] = 0; dst[off + 2] = 4;
+    dst[off + 3] = 8; // WINDOW_UPDATE
+    dst[off + 4] = 0;
+    net.writeU32BE(dst, off + 5, sid);
+    net.writeU32BE(dst, off + 9, inc);
+    return off + 13;
 }
 
 // RFC 7541 Appendix B Huffman decoder covering ASCII header names, values, and paths.
@@ -58,16 +71,15 @@ export function hpackDecodeHuffman(src: readonly u8[], srcOff: i64, srcLen: i64,
                     if (c8 >= 248 && c8 <= 253) { used = 8; sym = t8[c8 - 248] as i64; }
                     else if (nbits >= 10) {
                         const c10 = (acc >> (nbits - 10)) & 1023;
-                        if (c10 == 0x3FC) { used = 10; sym = 63; }      // '?'
-                        else if (c10 == 0x3F8) { used = 10; sym = 33; } // '!'
-                        else if (c10 == 0x3F9) { used = 10; sym = 34; } // '"'
-                        else if (c10 == 0x3FA) { used = 10; sym = 40; } // '('
-                        else if (c10 == 0x3FB) { used = 10; sym = 41; } // ')'
+                        if (c10 == 0x3FC) { used = 10; sym = 63; }
+                        else if (c10 == 0x3F8) { used = 10; sym = 33; }
+                        else if (c10 == 0x3F9) { used = 10; sym = 34; }
+                        else if (c10 == 0x3FA) { used = 10; sym = 40; }
                         else if (c10 == 0x3FB) { used = 10; sym = 41; }
                         else if (nbits >= 11) {
                             const c11 = (acc >> (nbits - 11)) & 2047;
-                            if (c11 == 0x7FA) { used = 11; sym = 43; } // '+'
-                            else if (c11 == 0x7FB) { used = 11; sym = 39; } // '\''
+                            if (c11 == 0x7FA) { used = 11; sym = 43; }
+                            else if (c11 == 0x7FB) { used = 11; sym = 39; }
                         }
                     }
                 }
@@ -81,62 +93,75 @@ export function hpackDecodeHuffman(src: readonly u8[], srcOff: i64, srcLen: i64,
     return olen;
 }
 
-function hpackStaticName(idx: i64): str {
-    if (idx == 1) { return ":authority"; }
-    if (idx == 2 || idx == 3) { return ":method"; }
-    if (idx == 4 || idx == 5) { return ":path"; }
-    if (idx == 6 || idx == 7) { return ":scheme"; }
-    if (idx == 16) { return "accept-encoding"; }
-    if (idx == 17) { return "accept-language"; }
-    if (idx == 19) { return "accept"; }
-    if (idx == 23) { return "authorization"; }
-    if (idx == 28) { return "content-length"; }
-    if (idx == 31) { return "content-type"; }
-    if (idx == 32) { return "cookie"; }
-    if (idx == 38) { return "host"; }
-    if (idx == 58) { return "user-agent"; }
-    return "";
+// Direct raw-pointer HTTP/2 200 OK JSON HEADERS + DATA frame header writer.
+// Emits 29B HEADERS + 9B DATA header straight to dstPtr + wpos (0 slice bounds checks!).
+export function h2WriteJson200HeaderPtr(dstPtr: ptr, wpos: i64, sid: i64, bodyLen: i64): i64 {
+    const sidBE = (((sid & 0xFF) << 24) | (((sid >> 8) & 0xFF) << 16) | (((sid >> 16) & 0xFF) << 8) | ((sid >> 24) & 0x7F));
+    unsafe {
+        // 9B HEADERS frame header (len=20, type=1, flags=4 END_HEADERS, sid) + 20B HPACK block
+        memWrite(dstPtr + wpos,      0x0000000401140000); // LE for 00 00 14 01 04 00 00 00
+        memWrite32(dstPtr + wpos + 5, sidBE);
+        memWrite8(dstPtr + wpos + 9,  0x88);              // :status: 200
+        memWrite(dstPtr + wpos + 10, 0x696C70706110100F); // LE for 0F 10 10 a p p l i
+        memWrite(dstPtr + wpos + 18, 0x6A2F6E6F69746163); // LE for c a t i o n / j
+        memWrite32(dstPtr + wpos + 26, 0x006E6F73);       // LE for s o n
+        // 9B DATA frame header (len=bodyLen, type=0, flags=1 END_STREAM, sid)
+        memWrite8(dstPtr + wpos + 29, (bodyLen >> 16) & 255);
+        memWrite8(dstPtr + wpos + 30, (bodyLen >> 8) & 255);
+        memWrite8(dstPtr + wpos + 31, bodyLen & 255);
+        memWrite8(dstPtr + wpos + 32, 0);
+        memWrite8(dstPtr + wpos + 33, 1);
+        memWrite32(dstPtr + wpos + 34, sidBE);
+    }
+    return wpos + 38;
 }
 
-function hpackReadStr(src: readonly u8[], off: i64, end: i64, nextPos: i64[]): str {
-    let p = off;
-    if (p >= end) { nextPos[0] = end; return ""; }
-    const b0 = src[p] as i64;
-    const isHuff = (b0 & 128) != 0;
-    let slen = b0 & 127;
-    p += 1;
-    if (slen == 127) {
-        let shift = 0;
-        while (p < end) {
-            const nb = src[p] as i64;
-            p += 1;
-            slen += (nb & 127) << shift;
-            shift += 7;
-            if ((nb & 128) == 0) { break; }
+// Ultra-fast single-frame inline decoder for common GET requests:
+// Matches 0x82 (:method: GET), 0x86 (:scheme: http), 0x04 <len> <path...>
+// Returns true on fast-path hit, writing [1, uOff, uLen, pLen, 0, 0] into meta.
+export function h2TryDecodeFastGet(src: readonly u8[], off: i64, end: i64, meta: i64[]): bool {
+    if (off + 5 > end) { return false; }
+    const b0 = src[off] as i64;
+    const b1 = src[off + 1] as i64;
+    const b2 = src[off + 2] as i64;
+    if (b0 == 0x82 && b1 == 0x86 && b2 == 0x04) {
+        const vb = src[off + 3] as i64;
+        if ((vb & 128) == 0) {
+            const pOff = off + 4;
+            if (pOff + vb <= end) {
+                let pLen = vb;
+                for (const i of 0..vb) {
+                    if (src[pOff + i] == 63) { pLen = i; break; }
+                }
+                meta[0] = 1;
+                meta[1] = pOff;
+                meta[2] = vb;
+                meta[3] = pLen;
+                meta[4] = 0;
+                meta[5] = 0;
+                return true;
+            }
         }
     }
-    if (p + slen > end) { nextPos[0] = end; return ""; }
-    nextPos[0] = p + slen;
-    if (!isHuff) {
-        return bytesToStr(src, p, p + slen);
-    }
-    let tmp: u8[2048] = [0; 2048];
-    const dn = hpackDecodeHuffman(src, p, slen, tmp);
-    return bytesToStr(tmp, 0, dn);
+    return false;
 }
 
-// Decode an HPACK header block into "METHOD\nPATH\nheader1: val1\r\n..."
-export function h2DecodeHeaderBlock(src: readonly u8[], off: i64, end: i64): str {
-    let method = "GET";
-    let path = "/";
-    let hdrs = StringBuilder.new();
+// Zero-allocation HPACK request decoder!
+// Input:  meta[0] = hStart, meta[1] = hEnd
+// Output: meta = [methodCode, urlOff, urlLen, pathLen, isHuffUrl, isJsonCt]
+export function h2DecodeFast(src: readonly u8[], h2UrlBuf: u8[], meta: i64[]): bool {
+    const off = meta[0];
+    const end = meta[1];
+    let mCode = 1; // GET
+    let uOff = 0;
+    let uLen = 0;
+    let isHuffUrl = 0;
+    let isJsonCt = 0;
     let p = off;
-    let posOut: i64[1] = [0];
 
     while (p < end) {
         const b = src[p] as i64;
         if ((b & 128) != 0) {
-            // Indexed header field
             let idx = b & 127;
             p += 1;
             if (idx == 127) {
@@ -147,12 +172,17 @@ export function h2DecodeHeaderBlock(src: readonly u8[], off: i64, end: i64): str
                     if ((nb & 128) == 0) { break; }
                 }
             }
-            if (idx == 2) { method = "GET"; }
-            else if (idx == 3) { method = "POST"; }
-            else if (idx == 4) { path = "/"; }
-            else if (idx == 5) { path = "/index.html"; }
+            if (idx == 2) { mCode = 1; }
+            else if (idx == 3) { mCode = 2; }
+            else if (idx == 4) {
+                h2UrlBuf[0] = 47;
+                uOff = 0; uLen = 1; isHuffUrl = 1;
+            } else if (idx == 5) {
+                uOff = 0; uLen = 11; isHuffUrl = 1;
+                net.writeU64BE(h2UrlBuf, 0, 0x2F696E6465782E68);
+                net.writeU32BE(h2UrlBuf, 7, 0x746D6C00);
+            }
         } else if ((b & 224) == 32) {
-            // Dynamic table size update
             let v = b & 31;
             p += 1;
             if (v == 31) {
@@ -160,7 +190,6 @@ export function h2DecodeHeaderBlock(src: readonly u8[], off: i64, end: i64): str
                 p += 1;
             }
         } else {
-            // Literal header field (with or without indexing)
             let nameIdx = 0;
             if ((b & 192) == 64) {
                 nameIdx = b & 63;
@@ -185,34 +214,107 @@ export function h2DecodeHeaderBlock(src: readonly u8[], off: i64, end: i64): str
                     }
                 }
             }
-            let name = "";
+            let nStart = 0;
+            let nLen = 0;
+            let nHuff = false;
             if (nameIdx == 0) {
-                name = hpackReadStr(src, p, end, posOut);
-                p = posOut[0];
-            } else {
-                name = hpackStaticName(nameIdx);
+                if (p >= end) { break; }
+                const nb0 = src[p] as i64;
+                nHuff = (nb0 & 128) != 0;
+                nLen = nb0 & 127; p += 1;
+                if (nLen == 127) {
+                    let shift = 0;
+                    while (p < end) {
+                        const nb = src[p] as i64; p += 1;
+                        nLen += (nb & 127) << shift; shift += 7;
+                        if ((nb & 128) == 0) { break; }
+                    }
+                }
+                nStart = p;
+                p += nLen;
             }
-            const val = hpackReadStr(src, p, end, posOut);
-            p = posOut[0];
+            if (p >= end) { break; }
+            const vb0 = src[p] as i64;
+            const vHuff = (vb0 & 128) != 0;
+            let vLen = vb0 & 127; p += 1;
+            if (vLen == 127) {
+                let shift = 0;
+                while (p < end) {
+                    const nb = src[p] as i64; p += 1;
+                    vLen += (nb & 127) << shift; shift += 7;
+                    if ((nb & 128) == 0) { break; }
+                }
+            }
+            if (p + vLen > end) { break; }
 
-            if (name == ":method") { method = val; }
-            else if (name == ":path") { path = val; }
-            else if (name.len() > 0 && name[0] != 58) {
-                hdrs.append(name);
-                hdrs.append(": ");
-                hdrs.append(val);
-                hdrs.append("\r\n");
+            if (nameIdx == 4 || nameIdx == 5) {
+                // :path (ZERO-COPY straight into src for non-Huffman!)
+                if (!vHuff) {
+                    uOff = p;
+                    uLen = vLen;
+                    isHuffUrl = 0;
+                } else {
+                    uOff = 0;
+                    uLen = hpackDecodeHuffman(src, p, vLen, h2UrlBuf);
+                    isHuffUrl = 1;
+                }
+            } else if (nameIdx == 2 || nameIdx == 3) {
+                // :method
+                if (!vHuff && vLen >= 3) {
+                    const c0 = src[p] as i64;
+                    if (c0 == 71) { mCode = 1; }      // GET
+                    else if (c0 == 80) {
+                        if (vLen == 4) { mCode = 2; } // POST
+                        else if (vLen == 3) { mCode = 3; } // PUT
+                        else { mCode = 4; }           // PATCH
+                    } else if (c0 == 68) { mCode = 5; } // DELETE
+                    else if (c0 == 72) { mCode = 6; } // HEAD
+                    else if (c0 == 79) { mCode = 7; } // OPTIONS
+                }
+            } else if (nameIdx == 31 && !vHuff && vLen >= 16) {
+                // content-type: check "application/json"
+                if (net.readU64BE(src, p) == 0x6170706C69636174 &&
+                    net.readU64BE(src, p + 8) == 0x696F6E2F6A736F6E) {
+                    isJsonCt = 1;
+                }
+            } else if (nameIdx == 0 && !nHuff && nLen == 5 && !vHuff && vLen >= 3) {
+                // literal ":path"
+                if (net.readU32BE(src, nStart) == 0x3A706174 && src[nStart + 4] == 104) {
+                    uOff = p; uLen = vLen; isHuffUrl = 0;
+                }
             }
+            p += vLen;
         }
     }
-    return `${method}\n${path}\n${hdrs.toString()}`;
+
+    if (uLen == 0) {
+        h2UrlBuf[0] = 47;
+        uOff = 0; uLen = 1; isHuffUrl = 1;
+    }
+
+    // Find '?' inside URL
+    let pLen = uLen;
+    if (isHuffUrl == 0) {
+        for (const i of 0..uLen) {
+            if (src[uOff + i] == 63) { pLen = i; break; }
+        }
+    } else {
+        for (const i of 0..uLen) {
+            if (h2UrlBuf[uOff + i] == 63) { pLen = i; break; }
+        }
+    }
+
+    meta[0] = mCode;
+    meta[1] = uOff;
+    meta[2] = uLen;
+    meta[3] = pLen;
+    meta[4] = isHuffUrl;
+    meta[5] = isJsonCt;
+    return true;
 }
 
 function appendHpackLen(dst: u8[], wpos: i64, n: i64): i64 {
-    if (n < 127) {
-        dst[wpos] = n as u8;
-        return wpos + 1;
-    }
+    if (n < 127) { dst[wpos] = n as u8; return wpos + 1; }
     dst[wpos] = 127;
     let wp = wpos + 1;
     let rem = n - 127;
@@ -226,9 +328,8 @@ function appendHpackLen(dst: u8[], wpos: i64, n: i64): i64 {
 }
 
 function appendHpackStr(dst: u8[], wpos: i64, s: str, toLower: bool): i64 {
-    let wp = wpos;
+    let wp = appendHpackLen(dst, wpos, s.len());
     const n = s.len();
-    wp = appendHpackLen(dst, wp, n);
     for (const i of 0..n) {
         let ch = s[i];
         if (toLower && ch >= 65 && ch <= 90) { ch = (ch + 32) as u8; }
@@ -244,13 +345,12 @@ function appendHpackHeaderLine(dst: u8[], wpos: i64, line: str): i64 {
     const k = line.slice(0, col).trim();
     const v = line.slice(col + 1, line.len()).trim();
     if (k.len() == 0) { return wpos; }
-    dst[wpos] = 0; // literal without indexing, new name
+    dst[wpos] = 0;
     let wp = appendHpackStr(dst, wpos + 1, k, true);
-    wp = appendHpackStr(dst, wp, v, false);
-    return wp;
+    return appendHpackStr(dst, wp, v, false);
 }
 
-// Encode HTTP/2 HEADERS + DATA frames for stream `sid` from Lumora's ctx block.
+// Fast-path HTTP/2 HEADERS + DATA frame encoder using 64-bit inline writes & 8-byte payload copy!
 export function h2EncodeResponse(dst: u8[], wpos: i64, sid: i64, ctx: ptr): i64 {
     let status = 200;
     let bodyPtr: ptr = 0 as ptr;
@@ -271,9 +371,66 @@ export function h2EncodeResponse(dst: u8[], wpos: i64, sid: i64, ctx: ptr): i64 
         ctLen = memRead(ctx + 64);
     }
 
-    // Build HPACK header block starting at wpos + 9
+    // ULTRA-FAST PATH: 200/400/404/500 + application/json + no custom headers!
+    // Emits entire 9B HEADERS frame header + 20B HPACK block in just 4 writeU64BE stores!
+    if (hdrLen == 0 && ctKind == 1) {
+        let stByte = 0;
+        if (status == 200) { stByte = 0x88; }
+        else if (status == 400) { stByte = 0x8C; }
+        else if (status == 404) { stByte = 0x8D; }
+        else if (status == 500) { stByte = 0x8E; }
+        if (stByte != 0) {
+            let hFlags = 4;
+            if (bodyLen == 0) { hFlags = 5; }
+            // Frame len = 20 (0x14), type = 1 (HEADERS), flags = hFlags, sid
+            net.writeU64BE(dst, wpos,      0x0000140100000000 | (hFlags << 24));
+            net.writeU32BE(dst, wpos + 5,  sid);
+            // HPACK: stByte, 0x0F, 0x10, 0x10, "application/json" (20 bytes total!)
+            dst[wpos + 9] = stByte as u8;
+            net.writeU64BE(dst, wpos + 10, 0x0F10106170706C69); // \x0F\x10\x10appli
+            net.writeU64BE(dst, wpos + 18, 0x636174696F6E2F6A); // cation/j
+            net.writeU32BE(dst, wpos + 26, 0x736F6E00);         // son
+            let wp = wpos + 29;
+            if (bodyLen > 0) {
+                if (bodyLen <= 16384) {
+                    dst[wp]     = ((bodyLen >> 16) & 255) as u8;
+                    dst[wp + 1] = ((bodyLen >> 8) & 255) as u8;
+                    dst[wp + 2] = (bodyLen & 255) as u8;
+                    dst[wp + 3] = 0; // DATA
+                    dst[wp + 4] = 1; // END_STREAM
+                    net.writeU32BE(dst, wp + 5, sid);
+                    wp += 9;
+                    let dstPtr: ptr = 0 as ptr;
+                    unsafe { dstPtr = addrOf(dst[0]); }
+                    memCopyRaw(dstPtr + wp, bodyPtr, bodyLen);
+                    return wp + bodyLen;
+                }
+                let sent = 0;
+                while (sent < bodyLen) {
+                    let chunk = bodyLen - sent;
+                    if (chunk > 16384) { chunk = 16384; }
+                    let dFlags = 0;
+                    if (sent + chunk == bodyLen) { dFlags = 1; }
+                    dst[wp]     = ((chunk >> 16) & 255) as u8;
+                    dst[wp + 1] = ((chunk >> 8) & 255) as u8;
+                    dst[wp + 2] = (chunk & 255) as u8;
+                    dst[wp + 3] = 0;
+                    dst[wp + 4] = dFlags as u8;
+                    net.writeU32BE(dst, wp + 5, sid);
+                    wp += 9;
+                    let dstPtr: ptr = 0 as ptr;
+                    unsafe { dstPtr = addrOf(dst[0]); }
+                    memCopyRaw(dstPtr + wp, bodyPtr + sent, chunk);
+                    wp += chunk;
+                    sent += chunk;
+                }
+            }
+            return wp;
+        }
+    }
+
+    // General path (custom status, custom headers, non-JSON content types)
     let hp = wpos + 9;
-    // :status
     if (status == 200) { dst[hp] = 0x88; hp += 1; }
     else if (status == 204) { dst[hp] = 0x89; hp += 1; }
     else if (status == 400) { dst[hp] = 0x8C; hp += 1; }
@@ -281,12 +438,11 @@ export function h2EncodeResponse(dst: u8[], wpos: i64, sid: i64, ctx: ptr): i64 
     else if (status == 500) { dst[hp] = 0x8E; hp += 1; }
     else {
         const stStr = status.toString();
-        dst[hp] = 0x08; hp += 1; // literal :status (static index 8)
+        dst[hp] = 0x08; hp += 1;
         hp = appendHpackLen(dst, hp, stStr.len());
         for (const i of 0..stStr.len()) { dst[hp] = stStr[i]; hp += 1; }
     }
 
-    // content-type
     let ct = "";
     if (ctKind == 1) { ct = "application/json"; }
     else if (ctKind == 2) { ct = "text/plain; charset=utf-8"; }
@@ -301,12 +457,11 @@ export function h2EncodeResponse(dst: u8[], wpos: i64, sid: i64, ctx: ptr): i64 
         ct = sb.toString();
     }
     if (ct.len() > 0) {
-        dst[hp] = 0x0F; dst[hp + 1] = 0x10; hp += 2; // literal content-type (static index 31)
+        dst[hp] = 0x0F; dst[hp + 1] = 0x10; hp += 2;
         hp = appendHpackLen(dst, hp, ct.len());
         for (const i of 0..ct.len()) { dst[hp] = ct[i]; hp += 1; }
     }
 
-    // Custom headers from hdrBuf ("Name: Val\r\n"...)
     if (hdrLen > 0) {
         let sb = StringBuilder.new();
         for (const i of 0..hdrLen) {
@@ -321,37 +476,34 @@ export function h2EncodeResponse(dst: u8[], wpos: i64, sid: i64, ctx: ptr): i64 
     }
 
     const hBlockLen = hp - (wpos + 9);
-    let hFlags = 4; // END_HEADERS
-    if (bodyLen == 0) { hFlags = 5; } // END_HEADERS | END_STREAM
+    let hFlags = 4;
+    if (bodyLen == 0) { hFlags = 5; }
     dst[wpos]     = ((hBlockLen >> 16) & 255) as u8;
     dst[wpos + 1] = ((hBlockLen >> 8) & 255) as u8;
     dst[wpos + 2] = (hBlockLen & 255) as u8;
-    dst[wpos + 3] = 1; // HEADERS
+    dst[wpos + 3] = 1;
     dst[wpos + 4] = hFlags as u8;
     net.writeU32BE(dst, wpos + 5, sid);
 
     let wp = hp;
     if (bodyLen > 0) {
-        // Send DATA in <= 16384-byte chunks per RFC 9113 default max frame size
+        let dstPtr: ptr = 0 as ptr;
+        unsafe { dstPtr = addrOf(dst[0]); }
         let sent = 0;
         while (sent < bodyLen) {
             let chunk = bodyLen - sent;
             if (chunk > 16384) { chunk = 16384; }
             let dFlags = 0;
-            if (sent + chunk == bodyLen) { dFlags = 1; } // END_STREAM
+            if (sent + chunk == bodyLen) { dFlags = 1; }
             dst[wp]     = ((chunk >> 16) & 255) as u8;
             dst[wp + 1] = ((chunk >> 8) & 255) as u8;
             dst[wp + 2] = (chunk & 255) as u8;
-            dst[wp + 3] = 0; // DATA
+            dst[wp + 3] = 0;
             dst[wp + 4] = dFlags as u8;
             net.writeU32BE(dst, wp + 5, sid);
             wp += 9;
-            for (const i of 0..chunk) {
-                let b = 0;
-                unsafe { b = memRead8(bodyPtr + sent + i); }
-                dst[wp] = b as u8;
-                wp += 1;
-            }
+            memCopyRaw(dstPtr + wp, bodyPtr + sent, chunk);
+            wp += chunk;
             sent += chunk;
         }
     }

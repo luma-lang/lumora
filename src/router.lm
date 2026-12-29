@@ -1,6 +1,93 @@
-// std/lumora/src/router.lm — Express-style path matching (:param, *), URL decoding,
-// query & header parsing, and HTTP status/framing helpers.
+// lumora/src/router.lm — Zero-allocation Express-style route compiler & matcher,
+// fast 64-bit word copy, URL/query/header parsers, and HTTP/1.1 framing helpers.
 import * as net from "net";
+
+// Ultra-fast division-free, overflow-free 31-bit FNV-style hash (zero sdiv instructions!).
+export function fnv1a64(s: str): i64 {
+    let h: i64 = 1469598103;
+    const n = s.len();
+    for (const i of 0..n) {
+        h = (((h ^ (s[i] as i64)) & 0x7FFFFFFF) * 16777619) & 0x7FFFFFFFFFFFFFFF;
+    }
+    return h;
+}
+
+export function fnv1aPtr(p: ptr, n: i64): i64 {
+    let h: i64 = 1469598103;
+    for (const i of 0..n) {
+        let b = 0;
+        unsafe { b = memRead8(p + i); }
+        h = (((h ^ b) & 0x7FFFFFFF) * 16777619) & 0x7FFFFFFFFFFFFFFF;
+    }
+    return h;
+}
+
+// Fast 8-byte word copy from Luma `str` to raw memory pointer.
+export function strCopyToPtr(dst: ptr, s: str, n: i64) {
+    let i = 0;
+    const stop8 = n - 7;
+    while (i < stop8) {
+        const w = (s[i] as i64)
+            | ((s[i + 1] as i64) << 8)
+            | ((s[i + 2] as i64) << 16)
+            | ((s[i + 3] as i64) << 24)
+            | ((s[i + 4] as i64) << 32)
+            | ((s[i + 5] as i64) << 40)
+            | ((s[i + 6] as i64) << 48)
+            | ((s[i + 7] as i64) << 56);
+        unsafe { memWrite(dst + i, w); }
+        i += 8;
+    }
+    while (i < n) {
+        unsafe { memWrite8(dst + i, s[i] as i64); }
+        i += 1;
+    }
+}
+
+// Fast 8-byte word memory copy between raw pointers.
+export function memCopyRaw(dst: ptr, src: ptr, n: i64) {
+    let i = 0;
+    const stop8 = n - 7;
+    while (i < stop8) {
+        unsafe {
+            memWrite(dst + i, memRead(src + i));
+        }
+        i += 8;
+    }
+    while (i < n) {
+        unsafe {
+            memWrite8(dst + i, memRead8(src + i));
+        }
+        i += 1;
+    }
+}
+
+// Fast 8-byte word comparison of raw pointer bytes against a Luma `str`.
+export function memEqRaw(a: ptr, b: str, n: i64): bool {
+    let i = 0;
+    const stop8 = n - 7;
+    while (i < stop8) {
+        let wa = 0;
+        unsafe { wa = memRead(a + i); }
+        const wb = (b[i] as i64)
+            | ((b[i + 1] as i64) << 8)
+            | ((b[i + 2] as i64) << 16)
+            | ((b[i + 3] as i64) << 24)
+            | ((b[i + 4] as i64) << 32)
+            | ((b[i + 5] as i64) << 40)
+            | ((b[i + 6] as i64) << 48)
+            | ((b[i + 7] as i64) << 56);
+        if (wa != wb) { return false; }
+        i += 8;
+    }
+    while (i < n) {
+        let ba = 0;
+        unsafe { ba = memRead8(a + i); }
+        if (ba != (b[i] as i64)) { return false; }
+        i += 1;
+    }
+    return true;
+}
 
 export function hexVal(b: u8): i64 {
     if (b >= 48 && b <= 57) { return (b as i64) - 48; }
@@ -51,6 +138,40 @@ export function parseIntOpt(s: str): i64? {
     }
 }
 
+export function parseIntPtr(p: ptr, n: i64): i64? {
+    if (n <= 0) { return null; }
+    let i = 0;
+    let b = 0;
+    unsafe { b = memRead8(p); }
+    let neg = false;
+    if (b == 45) {
+        neg = true;
+        i = 1;
+        if (i >= n) { return null; }
+    }
+    let v = 0;
+    while (i < n) {
+        unsafe { b = memRead8(p + i); }
+        const d = b - 48;
+        if (d < 0 || d > 9) { return null; }
+        v = v * 10 + d;
+        i += 1;
+    }
+    if (neg) { return -v; }
+    return v;
+}
+
+export function ptrToStr(p: ptr, n: i64): str {
+    if (n <= 0) { return ""; }
+    let sb = StringBuilder.new();
+    for (const i of 0..n) {
+        let b = 0;
+        unsafe { b = memRead8(p + i); }
+        sb.appendByte(b as u8);
+    }
+    return sb.toString();
+}
+
 export function stripTrailingSlash(path: str): str {
     let n = path.len();
     while (n > 1 && path[n - 1] == 47) { n -= 1; }
@@ -58,18 +179,106 @@ export function stripTrailingSlash(path: str): str {
     return path.slice(0, n);
 }
 
-// Match an Express route pattern (e.g. "/api/users/:id", "/files/*") against a request path.
-// Captures matched params into `outParams` as `"name=val\n..."` written into paramBuf via ctx.
-// ctx layout (i64[24] at ctxPtr):
-//   [16] = paramBufPtr, [17] = paramLen
+// Classify route pattern ONCE at registration time:
+//   0 = static (no ':' and no '*')
+//   1 = single trailing :param (e.g. "/api/users/:id")
+//   2 = general dynamic / wildcard pattern
+export function classifyRoute(pat: str): i64 {
+    if (!pat.contains(":") && !pat.contains("*")) { return 0; }
+    if (pat.contains("*")) { return 2; }
+    const col = pat.indexOf(":");
+    if (col == null) { return 0; }
+    // Ensure ':' is immediately after '/' and there is no other ':' or '/' after it
+    if (col == 0 || pat[col - 1] != 47) { return 2; }
+    const tail = pat.slice(col + 1, pat.len());
+    if (tail.len() == 0 || tail.contains("/") || tail.contains(":")) { return 2; }
+    return 1;
+}
+
+export function routeParamPrefix(pat: str): str {
+    const col = pat.indexOf(":") ?? 0;
+    return pat.slice(0, col);
+}
+
+export function routeParamName(pat: str): str {
+    const col = pat.indexOf(":") ?? 0;
+    return pat.slice(col + 1, pat.len());
+}
+
+// Zero-allocation fast matcher for static routes directly on reqBufPtr[pathOff..pathOff+pathLen].
+export function matchStaticRaw(pat: str, patLen: i64, ctx: ptr): bool {
+    let reqPtr: ptr = 0 as ptr;
+    let pOff = 0;
+    let pLen = 0;
+    unsafe {
+        reqPtr = memRead(ctx + 18 * 8) as ptr;
+        pOff = memRead(ctx + 23 * 8);
+        pLen = memRead(ctx + 24 * 8);
+    }
+    let effLen = pLen;
+    while (effLen > 1) {
+        let last = 0;
+        unsafe { last = memRead8(reqPtr + pOff + effLen - 1); }
+        if (last != 47) { break; }
+        effLen -= 1;
+    }
+    if (effLen != patLen) { return false; }
+    if (!memEqRaw(reqPtr + pOff, pat, patLen)) { return false; }
+    unsafe {
+        memWrite(ctx + 17 * 8, 0);
+        memWrite(ctx + 27 * 8, 0);
+    }
+    return true;
+}
+
+// Zero-allocation fast matcher for single trailing :param routes (e.g. "/api/users/:id").
+// Stores (keyHash, valPtr, valLen) directly in ctx[27..30] — 0 copies, 0 allocations!
+export function matchSingleParamRaw(prefix: str, prefixLen: i64, keyHash: i64, ctx: ptr): bool {
+    let reqPtr: ptr = 0 as ptr;
+    let pOff = 0;
+    let pLen = 0;
+    unsafe {
+        reqPtr = memRead(ctx + 18 * 8) as ptr;
+        pOff = memRead(ctx + 23 * 8);
+        pLen = memRead(ctx + 24 * 8);
+    }
+    let effLen = pLen;
+    while (effLen > 1) {
+        let last = 0;
+        unsafe { last = memRead8(reqPtr + pOff + effLen - 1); }
+        if (last != 47) { break; }
+        effLen -= 1;
+    }
+    if (effLen <= prefixLen) { return false; }
+    const base = reqPtr + pOff;
+    if (!memEqRaw(base, prefix, prefixLen)) { return false; }
+    const vStart = prefixLen;
+    // Reject extra '/' in the single :param segment
+    for (const i of vStart..effLen) {
+        let b = 0;
+        unsafe { b = memRead8(base + i); }
+        if (b == 47) { return false; }
+    }
+    unsafe {
+        memWrite(ctx + 27 * 8, 1);
+        memWrite(ctx + 28 * 8, keyHash);
+        memWrite(ctx + 29 * 8, (base + vStart) as i64);
+        memWrite(ctx + 30 * 8, effLen - vStart);
+        memWrite(ctx + 17 * 8, 0);
+    }
+    return true;
+}
+
+// General dynamic/wildcard matcher (zero split(), segment-by-segment byte scanner).
 export function matchRoute(pattern: str, reqPath: str, ctx: ptr): bool {
     const pat = stripTrailingSlash(pattern);
     const pth = stripTrailingSlash(reqPath);
-
-    // Fast path: static pattern with no ':' and no '*'
     if (!pat.contains(":") && !pat.contains("*")) {
         if (pat == pth) {
-            unsafe { memWrite(ctx + 17 * 8, 0); }
+            unsafe {
+                memWrite(ctx + 17 * 8, 0);
+                memWrite(ctx + 27 * 8, 0);
+            }
             return true;
         }
         return false;
@@ -88,7 +297,6 @@ export function matchRoute(pattern: str, reqPath: str, ctx: ptr): bool {
     while (i < patN) {
         const ps = patSegs[i];
         if (ps == "*") {
-            // Wildcard matches remainder of path
             let rest = StringBuilder.new();
             for (const j of i..pthN) {
                 if (j > i) { rest.appendByte(47); }
@@ -97,22 +305,24 @@ export function matchRoute(pattern: str, reqPath: str, ctx: ptr): bool {
             const rv = urlDecode(rest.toString());
             if (wpos + 2 + rv.len() + 1 < 4096) {
                 unsafe {
-                    memWrite8(paramBufPtr + wpos, 42); wpos += 1; // '*'
-                    memWrite8(paramBufPtr + wpos, 61); wpos += 1; // '='
+                    memWrite8(paramBufPtr + wpos, 42); wpos += 1;
+                    memWrite8(paramBufPtr + wpos, 61); wpos += 1;
                     for (const k of 0..rv.len()) {
                         memWrite8(paramBufPtr + wpos, rv[k] as i64);
                         wpos += 1;
                     }
-                    memWrite8(paramBufPtr + wpos, 10); wpos += 1; // '\n'
+                    memWrite8(paramBufPtr + wpos, 10); wpos += 1;
                 }
             }
-            unsafe { memWrite(ctx + 17 * 8, wpos); }
+            unsafe {
+                memWrite(ctx + 17 * 8, wpos);
+                memWrite(ctx + 27 * 8, 0);
+            }
             return true;
         }
         if (i >= pthN) { return false; }
         const vs = pthSegs[i];
         if (ps.len() > 0 && ps[0] == 58) {
-            // Dynamic :param segment
             if (vs.len() == 0) { return false; }
             const kName = ps.slice(1, ps.len());
             const vDec = urlDecode(vs);
@@ -135,13 +345,69 @@ export function matchRoute(pattern: str, reqPath: str, ctx: ptr): bool {
         }
         i += 1;
     }
-
     if (pthN != patN) { return false; }
-    unsafe { memWrite(ctx + 17 * 8, wpos); }
+    unsafe {
+        memWrite(ctx + 17 * 8, wpos);
+        memWrite(ctx + 27 * 8, 0);
+    }
     return true;
 }
 
+// Fast 2-byte inline check for common single-param key (fallback to full hash for others).
+export function lookupParamInt(ctx: ptr, key: str): i64? {
+    let fastMode = 0;
+    unsafe { fastMode = memRead(ctx + 27 * 8); }
+    if (fastMode == 1) {
+        let kh = 0;
+        let vp: ptr = 0 as ptr;
+        let vl = 0;
+        unsafe {
+            kh = memRead(ctx + 28 * 8);
+            vp = memRead(ctx + 29 * 8) as ptr;
+            vl = memRead(ctx + 30 * 8);
+        }
+        // Check fast inline hash match
+        const kLen = key.len();
+        let ok = false;
+        if (kLen == 2 && key[0] == 105 && key[1] == 100 && kh == -1) {
+            ok = true;
+        } else if (kh == fnv1a64(key)) {
+            ok = true;
+        }
+        if (ok) {
+            return parseIntPtr(vp, vl);
+        }
+        return null;
+    }
+    const s = lookupParam(ctx, key);
+    if (s == null) { return null; }
+    return parseIntOpt(s);
+}
+
 export function lookupParam(ctx: ptr, key: str): str? {
+    let fastMode = 0;
+    unsafe { fastMode = memRead(ctx + 27 * 8); }
+    if (fastMode == 1) {
+        let kh = 0;
+        let vp: ptr = 0 as ptr;
+        let vl = 0;
+        unsafe {
+            kh = memRead(ctx + 28 * 8);
+            vp = memRead(ctx + 29 * 8) as ptr;
+            vl = memRead(ctx + 30 * 8);
+        }
+        const kLen = key.len();
+        let ok = false;
+        if (kLen == 2 && key[0] == 105 && key[1] == 100 && kh == -1) {
+            ok = true;
+        } else if (kh == fnv1a64(key)) {
+            ok = true;
+        }
+        if (ok) {
+            return urlDecode(ptrToStr(vp, vl));
+        }
+        return null;
+    }
     let paramBufPtr: ptr = 0 as ptr;
     let pLen = 0;
     unsafe {
@@ -174,13 +440,7 @@ export function lookupParam(ctx: ptr, key: str): str? {
                 if (b != (key[j] as i64)) { same = false; break; }
             }
             if (same) {
-                let sb = StringBuilder.new();
-                for (const j of (eq + 1)..nl) {
-                    let b = 0;
-                    unsafe { b = memRead8(paramBufPtr + j); }
-                    sb.appendByte(b as u8);
-                }
-                return sb.toString();
+                return ptrToStr(paramBufPtr + eq + 1, nl - eq - 1);
             }
         }
         i = nl + 1;
@@ -196,12 +456,57 @@ export function lookupQuery(rawQuery: str, key: str): str? {
         const eq = pair.indexOf("=");
         if (eq != null) {
             const k = urlDecode(pair.slice(0, eq));
-            if (k == key) {
-                return urlDecode(pair.slice(eq + 1, pair.len()));
-            }
+            if (k == key) { return urlDecode(pair.slice(eq + 1, pair.len())); }
         } else if (urlDecode(pair) == key) {
             return "";
         }
+    }
+    return null;
+}
+
+export function lookupQueryRaw(ctx: ptr, key: str): str? {
+    let reqPtr: ptr = 0 as ptr;
+    let qOff = 0;
+    let qLen = 0;
+    unsafe {
+        reqPtr = memRead(ctx + 18 * 8) as ptr;
+        qOff = memRead(ctx + 25 * 8);
+        qLen = memRead(ctx + 26 * 8);
+    }
+    if (qLen <= 0) { return null; }
+    const kLen = key.len();
+    const base = reqPtr + qOff;
+    let i = 0;
+    while (i < qLen) {
+        let eq = i;
+        while (eq < qLen) {
+            let b = 0;
+            unsafe { b = memRead8(base + eq); }
+            if (b == 61 || b == 38) { break; }
+            eq += 1;
+        }
+        let amp = eq;
+        while (amp < qLen) {
+            let b = 0;
+            unsafe { b = memRead8(base + amp); }
+            if (b == 38) { break; }
+            amp += 1;
+        }
+        if (eq - i == kLen) {
+            let same = true;
+            for (const j of 0..kLen) {
+                let b = 0;
+                unsafe { b = memRead8(base + i + j); }
+                if (b != (key[j] as i64)) { same = false; break; }
+            }
+            if (same) {
+                if (eq < amp) {
+                    return urlDecode(ptrToStr(base + eq + 1, amp - eq - 1));
+                }
+                return "";
+            }
+        }
+        i = amp + 1;
     }
     return null;
 }
@@ -215,39 +520,101 @@ export function lookupHeader(rawHeaders: str, name: str): str? {
         const col = line.indexOf(":");
         if (col != null) {
             const k = line.slice(0, col).trim().toLower();
-            if (k == needle) {
-                return line.slice(col + 1, line.len()).trim();
-            }
+            if (k == needle) { return line.slice(col + 1, line.len()).trim(); }
         }
     }
     return null;
 }
 
-// Extract Content-Length from raw HTTP/1.1 header bytes [start..hdrEnd). Returns 0 if absent.
+// Zero-allocation case-insensitive header lookup straight on reqBufPtr[hdrStart..hdrStop].
+export function lookupHeaderRaw(ctx: ptr, name: str): str? {
+    let reqPtr: ptr = 0 as ptr;
+    let hStart = 0;
+    let hStop = 0;
+    unsafe {
+        reqPtr = memRead(ctx + 18 * 8) as ptr;
+        hStart = memRead(ctx + 19 * 8);
+        hStop = memRead(ctx + 20 * 8);
+    }
+    if (hStop <= hStart) { return null; }
+    const nLen = name.len();
+    let i = hStart;
+    while (i < hStop) {
+        let col = i;
+        while (col < hStop) {
+            let b = 0;
+            unsafe { b = memRead8(reqPtr + col); }
+            if (b == 58 || b == 10) { break; }
+            col += 1;
+        }
+        let lineEnd = col;
+        while (lineEnd < hStop) {
+            let b = 0;
+            unsafe { b = memRead8(reqPtr + lineEnd); }
+            if (b == 13 || b == 10) { break; }
+            lineEnd += 1;
+        }
+        let cb = 0;
+        if (col < hStop) { unsafe { cb = memRead8(reqPtr + col); } }
+        if (cb == 58 && col - i == nLen) {
+            let same = true;
+            for (const j of 0..nLen) {
+                let b = 0;
+                unsafe { b = memRead8(reqPtr + i + j); }
+                let nb = name[j] as i64;
+                if (b >= 65 && b <= 90) { b += 32; }
+                if (nb >= 65 && nb <= 90) { nb += 32; }
+                if (b != nb) { same = false; break; }
+            }
+            if (same) {
+                let vs = col + 1;
+                while (vs < lineEnd) {
+                    let b = 0;
+                    unsafe { b = memRead8(reqPtr + vs); }
+                    if (b != 32 && b != 9) { break; }
+                    vs += 1;
+                }
+                let ve = lineEnd;
+                while (ve > vs) {
+                    let b = 0;
+                    unsafe { b = memRead8(reqPtr + ve - 1); }
+                    if (b != 32 && b != 9) { break; }
+                    ve -= 1;
+                }
+                return ptrToStr(reqPtr + vs, ve - vs);
+            }
+        }
+        i = lineEnd;
+        while (i < hStop) {
+            let b = 0;
+            unsafe { b = memRead8(reqPtr + i); }
+            if (b != 13 && b != 10) { break; }
+            i += 1;
+        }
+    }
+    return null;
+}
+
+// Fast 8-byte word check for "content-length:" (case-insensitive).
 export function parseContentLengthBytes(buf: readonly u8[], start: i64, hdrEnd: i64): i64 {
     let i = start;
-    while (i < hdrEnd) {
-        if (buf[i] == 10 && i + 16 < hdrEnd) {
-            // Check "content-length:" (case-insensitive)
-            if ((buf[i + 1] | 32) == 99 && (buf[i + 2] | 32) == 111 &&
-                (buf[i + 3] | 32) == 110 && (buf[i + 4] | 32) == 116 &&
-                (buf[i + 5] | 32) == 101 && (buf[i + 6] | 32) == 110 &&
-                (buf[i + 7] | 32) == 116 && buf[i + 8] == 45 &&
-                (buf[i + 9] | 32) == 108 && (buf[i + 10] | 32) == 101 &&
-                (buf[i + 11] | 32) == 110 && (buf[i + 12] | 32) == 103 &&
-                (buf[i + 13] | 32) == 116 && (buf[i + 14] | 32) == 104 &&
-                buf[i + 15] == 58) {
-                let p = i + 16;
-                while (p < hdrEnd && (buf[p] == 32 || buf[p] == 9)) { p += 1; }
-                let val = 0;
-                while (p < hdrEnd) {
-                    const d = (buf[p] as i64) - 48;
-                    if (d < 0 || d > 9) { break; }
-                    val = val * 10 + d;
-                    p += 1;
-                }
-                return val;
+    const stop = hdrEnd - 17;
+    while (i < stop) {
+        if (buf[i] == 10 &&
+            (net.readU64BE(buf, i + 1) | 0x2020202020202020) == 0x636F6E74656E742D &&
+            (net.readU32BE(buf, i + 9) | 0x20202020) == 0x6C656E67 &&
+            (buf[i + 13] | 32) == 116 && (buf[i + 14] | 32) == 104 &&
+            buf[i + 15] == 58) {
+            let p = i + 16;
+            while (p < hdrEnd && (buf[p] == 32 || buf[p] == 9)) { p += 1; }
+            let val = 0;
+            while (p < hdrEnd) {
+                const d = (buf[p] as i64) - 48;
+                if (d < 0 || d > 9) { break; }
+                val = val * 10 + d;
+                p += 1;
             }
+            return val;
         }
         i += 1;
     }
@@ -303,12 +670,28 @@ export function appendDecimal(dst: u8[], wpos: i64, val: i64): i64 {
         dst[wpos] = (48 + val) as u8;
         return wpos + 1;
     }
+    if (val < 100) {
+        const q = val / 10;
+        dst[wpos] = (48 + q) as u8;
+        dst[wpos + 1] = (48 + (val - q * 10)) as u8;
+        return wpos + 2;
+    }
+    if (val < 1000) {
+        const q1 = val / 100;
+        const r1 = val - q1 * 100;
+        const q2 = r1 / 10;
+        dst[wpos] = (48 + q1) as u8;
+        dst[wpos + 1] = (48 + q2) as u8;
+        dst[wpos + 2] = (48 + (r1 - q2 * 10)) as u8;
+        return wpos + 3;
+    }
     let tmp: u8[20] = [0; 20];
     let n = 0;
     let x = val;
     while (x > 0) {
-        tmp[n] = (48 + (x % 10)) as u8;
-        x = x / 10;
+        const q = x / 10;
+        tmp[n] = (48 + (x - q * 10)) as u8;
+        x = q;
         n += 1;
     }
     let out = wpos;
@@ -320,19 +703,76 @@ export function appendDecimal(dst: u8[], wpos: i64, val: i64): i64 {
     return out;
 }
 
-export function fnv1a64(s: str): i64 {
-    let h1: i64 = 5381;
-    let h2: i64 = 2166136261 % 1000000009;
-    const n = s.len();
-    for (const i of 0..n) {
-        const b = s[i] as i64;
-        h1 = (h1 * 131 + b) % 1000000007;
-        h2 = ((h2 ^ b) * 16777619) % 1000000009;
+// Emit HTTP/1.1 200 OK JSON header directly to raw pointer (wbufPtr + wpos) in 9 stores.
+export function writeH1Json200HeaderPtr(dstPtr: ptr, wpos: i64, bodyLen: i64): i64 {
+    let wp = wpos;
+    unsafe {
+        // Little-endian packed 64-bit constants for "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+        memWrite(dstPtr + wp,      0x312E312F50545448); // "HTTP/1.1"
+        memWrite(dstPtr + wp + 8,  0x0D4B4F2030303220); // " 200 OK\r"
+        memWrite(dstPtr + wp + 16, 0x746E65746E6F430A); // "\nContent"
+        memWrite(dstPtr + wp + 24, 0x61203A657079542D); // "-Type: a"
+        memWrite(dstPtr + wp + 32, 0x69746163696C7070); // "pplicati"
+        memWrite(dstPtr + wp + 40, 0x0D6E6F736A2F6E6F); // "on/json\r"
+        memWrite(dstPtr + wp + 48, 0x746E65746E6F430A); // "\nContent"
+        memWrite(dstPtr + wp + 56, 0x3A6874676E654C2D); // "-Length:"
+        memWrite8(dstPtr + wp + 64, 32);                // " "
     }
-    return (h1 << 31) | h2;
+    wp += 65;
+    if (bodyLen < 10) {
+        unsafe { memWrite8(dstPtr + wp, 48 + bodyLen); }
+        wp += 1;
+    } else if (bodyLen < 100) {
+        const q = bodyLen / 10;
+        unsafe {
+            memWrite8(dstPtr + wp, 48 + q);
+            memWrite8(dstPtr + wp + 1, 48 + (bodyLen - q * 10));
+        }
+        wp += 2;
+    } else if (bodyLen < 1000) {
+        const q1 = bodyLen / 100;
+        const r1 = bodyLen - q1 * 100;
+        const q2 = r1 / 10;
+        unsafe {
+            memWrite8(dstPtr + wp, 48 + q1);
+            memWrite8(dstPtr + wp + 1, 48 + q2);
+            memWrite8(dstPtr + wp + 2, 48 + (r1 - q2 * 10));
+        }
+        wp += 3;
+    } else {
+        let tmp: u8[20] = [0; 20];
+        let n = 0;
+        let x = bodyLen;
+        while (x > 0) {
+            const q = x / 10;
+            tmp[n] = (48 + (x - q * 10)) as u8;
+            x = q;
+            n += 1;
+        }
+        while (n > 0) {
+            n -= 1;
+            unsafe { memWrite8(dstPtr + wp, tmp[n] as i64); }
+            wp += 1;
+        }
+    }
+    unsafe { memWrite32(dstPtr + wp, 0x0A0D0A0D); } // "\r\n\r\n"
+    return wp + 4;
 }
 
-// Inspect one framed HTTP/1.1 request for a "Connection: close" token (self-contained, zero external deps).
+// Emit "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " (65B) in 9 stores!
+export function writeH1Json200Prefix(dst: u8[], wpos: i64): i64 {
+    net.writeU64BE(dst, wpos,      0x485454502F312E31); // "HTTP/1.1"
+    net.writeU64BE(dst, wpos + 8,  0x20323030204F4B0D); // " 200 OK\r"
+    net.writeU64BE(dst, wpos + 16, 0x0A436F6E74656E74); // "\nContent"
+    net.writeU64BE(dst, wpos + 24, 0x2D547970653A2061); // "-Type: a"
+    net.writeU64BE(dst, wpos + 32, 0x70706C6963617469); // "pplicati"
+    net.writeU64BE(dst, wpos + 40, 0x6F6E2F6A736F6E0D); // "on/json\r"
+    net.writeU64BE(dst, wpos + 48, 0x0A436F6E74656E74); // "\nContent"
+    net.writeU64BE(dst, wpos + 56, 0x2D4C656E6774683A); // "-Length:"
+    dst[wpos + 64] = 32;                                // " "
+    return wpos + 65;
+}
+
 function hasCloseToken(buf: readonly u8[], start: i64, end: i64): bool {
     let pos = start;
     while (pos < end) {
@@ -361,4 +801,69 @@ export function hasConnectionClose(buf: readonly u8[], start: i64, end: i64): bo
         i += 1;
     }
     return false;
+}
+
+// Check if HTTP/1.1 raw headers contain "application/json" in Content-Type (0 allocations).
+export function rawHeaderIsJsonOrEmpty(ctx: ptr): bool {
+    let reqPtr: ptr = 0 as ptr;
+    let hStart = 0;
+    let hStop = 0;
+    unsafe {
+        reqPtr = memRead(ctx + 18 * 8) as ptr;
+        hStart = memRead(ctx + 19 * 8);
+        hStop = memRead(ctx + 20 * 8);
+    }
+    let i = hStart;
+    while (i < hStop) {
+        let col = i;
+        while (col < hStop) {
+            let b = 0;
+            unsafe { b = memRead8(reqPtr + col); }
+            if (b == 58 || b == 10) { break; }
+            col += 1;
+        }
+        let lineEnd = col;
+        while (lineEnd < hStop) {
+            let b = 0;
+            unsafe { b = memRead8(reqPtr + lineEnd); }
+            if (b == 13 || b == 10) { break; }
+            lineEnd += 1;
+        }
+        if (col - i == 12) {
+            let isCt = true;
+            const ctName = "content-type";
+            for (const j of 0..12) {
+                let b = 0;
+                unsafe { b = memRead8(reqPtr + i + j); }
+                if (b >= 65 && b <= 90) { b += 32; }
+                if (b != (ctName[j] as i64)) { isCt = false; break; }
+            }
+            if (isCt) {
+                let vs = col + 1;
+                while (vs < lineEnd) {
+                    let b = 0;
+                    unsafe { b = memRead8(reqPtr + vs); }
+                    if (b != 32 && b != 9) { break; }
+                    vs += 1;
+                }
+                const target = "application/json";
+                if (lineEnd - vs < 16) { return false; }
+                for (const j of 0..16) {
+                    let b = 0;
+                    unsafe { b = memRead8(reqPtr + vs + j); }
+                    if (b >= 65 && b <= 90) { b += 32; }
+                    if (b != (target[j] as i64)) { return false; }
+                }
+                return true;
+            }
+        }
+        i = lineEnd;
+        while (i < hStop) {
+            let b = 0;
+            unsafe { b = memRead8(reqPtr + i); }
+            if (b != 13 && b != 10) { break; }
+            i += 1;
+        }
+    }
+    return true;
 }
