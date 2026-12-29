@@ -17,7 +17,7 @@ import {
     jsonPtrGetInt, jsonPtrMatchStr
 } from "./json";
 import {
-    fnv1a64, fnv1aPtr, memCopyRaw, strCopyToPtr, parseIntOpt, ptrToStr,
+    fnv1a64, fnv1aPtr, memCopyRaw, memEqRaw, strCopyToPtr, parseIntOpt, ptrToStr,
     classifyRoute, routeParamPrefix, routeParamName,
     matchStaticRaw, matchSingleParamRaw, matchRoute,
     lookupParamInt, lookupParam, lookupQuery, lookupQueryRaw,
@@ -1910,16 +1910,23 @@ export struct Lumora {
 
     function usePath(mut self, prefix: str, mw: (Request, Response, NextFunction) => void) {
         const prev = self._mwHead;
+        const pfxLen = prefix.len();
         self._mwHead = (req: Request, res: Response) => {
             if (!prev(req, res)) { return false; }
             let sent = 0;
             let hasErr = 0;
+            let reqPtr: ptr = 0 as ptr;
+            let pOff = 0;
+            let pLen = 0;
             unsafe {
                 sent = memRead(req._ctx + 5 * 8);
                 hasErr = memRead(req._ctx + 10 * 8);
+                reqPtr = memRead(req._ctx + 18 * 8) as ptr;
+                pOff = memRead(req._ctx + 23 * 8);
+                pLen = memRead(req._ctx + 24 * 8);
             }
             if (sent != 0 || hasErr != 0) { return false; }
-            if (!req.fullPath().startsWith(prefix)) { return true; }
+            if (pLen < pfxLen || !memEqRaw(reqPtr + pOff, prefix, pfxLen)) { return true; }
             unsafe { memWrite(req._ctx + 9 * 8, 0); }
             const next = NextFunction { _ctx: req._ctx };
             mw(req, res, next);
