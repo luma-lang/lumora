@@ -1,0 +1,9 @@
+[package]
+name = "lumora"
+version = "0.0.1"
+description = "Lumora: Express.js-style web framework for Luma. Native HTTP/1.1 and HTTP/2 (h2c) server with routing, middleware, JSON, and zero dependencies."
+edition = "2026"
+luma_version = "0.10.10"
+
+[lib]
+entry = "src/lib.lm"

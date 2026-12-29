@@ -1,0 +1,1499 @@
+// std/lumora/src/lib.lm — Lumora: Express.js-inspired native HTTP/1.1 + HTTP/2 web framework for Luma.
+//
+// Quick example:
+//   import { lumora, json, jsonObj, jsonMsg, envInt } from "lumora";
+//   let app = lumora();
+//   app.use(json());
+//   app.get("/api/users/:id", (req, res) => {
+//       res.json(jsonObj().int("id", req.params.int("id") ?? 0).build());
+//   });
+//   app.listen(3000, () => { println("Server is running on http://localhost:3000"); });
+
+import * as net from "net";
+import * as os from "os";
+import * as sync from "sync";
+import {
+    jsonEscape, jsonValidate, jsonHasKey, jsonGetStr, jsonGetInt, jsonGetBool, jsonGetRaw
+} from "./json";
+import {
+    matchRoute, lookupParam, lookupQuery, lookupHeader, parseIntOpt,
+    parseContentLengthBytes, statusReason, bytesToStr, appendStrBytes, appendDecimal, fnv1a64,
+    hasConnectionClose
+} from "./router";
+import {
+    h2IsPreface, h2WriteServerSettings, h2WriteSettingsAck, h2DecodeHeaderBlock, h2EncodeResponse
+} from "./h2";
+
+// ============================================================================
+// Environment helpers (like Node's `process.env.PORT || 3000`)
+// ============================================================================
+
+export function envStr(name: str, fallback: str): str {
+    const v = os.env(name);
+    if (v == null || v == "") { return fallback; }
+    return v;
+}
+
+export function envInt(name: str, fallback: i64): i64 {
+    const v = os.env(name);
+    if (v == null || v == "") { return fallback; }
+    return parseIntOpt(v) ?? fallback;
+}
+
+// ============================================================================
+// JSON Builder & Helpers
+// ============================================================================
+
+export struct JsonBuilder {
+    _buf: str,
+    _count: i64,
+
+    function str(self, key: str, val: str): JsonBuilder {
+        let sep = "";
+        if (self._count > 0) { sep = ","; }
+        return JsonBuilder {
+            _buf: `${self._buf}${sep}"${jsonEscape(key)}":"${jsonEscape(val)}"`,
+            _count: self._count + 1,
+        };
+    }
+
+    function int(self, key: str, val: i64): JsonBuilder {
+        let sep = "";
+        if (self._count > 0) { sep = ","; }
+        return JsonBuilder {
+            _buf: `${self._buf}${sep}"${jsonEscape(key)}":${val}`,
+            _count: self._count + 1,
+        };
+    }
+
+    function bool(self, key: str, val: bool): JsonBuilder {
+        let sep = "";
+        if (self._count > 0) { sep = ","; }
+        let bv = "false";
+        if (val) { bv = "true"; }
+        return JsonBuilder {
+            _buf: `${self._buf}${sep}"${jsonEscape(key)}":${bv}`,
+            _count: self._count + 1,
+        };
+    }
+
+    function nullField(self, key: str): JsonBuilder {
+        let sep = "";
+        if (self._count > 0) { sep = ","; }
+        return JsonBuilder {
+            _buf: `${self._buf}${sep}"${jsonEscape(key)}":null`,
+            _count: self._count + 1,
+        };
+    }
+
+    function raw(self, key: str, rawJson: str): JsonBuilder {
+        let sep = "";
+        if (self._count > 0) { sep = ","; }
+        return JsonBuilder {
+            _buf: `${self._buf}${sep}"${jsonEscape(key)}":${rawJson}`,
+            _count: self._count + 1,
+        };
+    }
+
+    function build(self): str {
+        return `{${self._buf}}`;
+    }
+}
+
+export function jsonObj(): JsonBuilder {
+    return JsonBuilder { _buf: "", _count: 0 };
+}
+
+export function jsonMsg(msg: str): str {
+    return `{"message":"${jsonEscape(msg)}"}`;
+}
+
+export function jsonErr(msg: str): str {
+    return `{"error":"${jsonEscape(msg)}"}`;
+}
+
+export struct Json {
+    _unused: i64,
+
+    function obj(): JsonBuilder {
+        return JsonBuilder { _buf: "", _count: 0 };
+    }
+
+    function message(msg: str): str {
+        return `{"message":"${jsonEscape(msg)}"}`;
+    }
+
+    function error(msg: str): str {
+        return `{"error":"${jsonEscape(msg)}"}`;
+    }
+
+    function escape(s: str): str {
+        return jsonEscape(s);
+    }
+
+    function getStr(raw: str, key: str): str? {
+        return jsonGetStr(raw, key);
+    }
+
+    function getInt(raw: str, key: str): i64? {
+        return jsonGetInt(raw, key);
+    }
+
+    function getBool(raw: str, key: str): bool? {
+        return jsonGetBool(raw, key);
+    }
+
+    function has(raw: str, key: str): bool {
+        return jsonHasKey(raw, key);
+    }
+}
+
+// ============================================================================
+// Request, Params, Query, Headers, JsonBody, Response, NextFunction, Error
+// ============================================================================
+
+export struct Params {
+    _ctx: ptr,
+
+    function get(self, key: str): str? {
+        return lookupParam(self._ctx, key);
+    }
+
+    function str(self, key: str): str {
+        return lookupParam(self._ctx, key) ?? "";
+    }
+
+    function int(self, key: str): i64? {
+        const v = lookupParam(self._ctx, key);
+        if (v == null) { return null; }
+        return parseIntOpt(v);
+    }
+
+    function has(self, key: str): bool {
+        return lookupParam(self._ctx, key) != null;
+    }
+}
+
+export struct Query {
+    _raw: str,
+
+    function get(self, key: str): str? {
+        return lookupQuery(self._raw, key);
+    }
+
+    function str(self, key: str): str {
+        return lookupQuery(self._raw, key) ?? "";
+    }
+
+    function int(self, key: str): i64? {
+        const v = lookupQuery(self._raw, key);
+        if (v == null) { return null; }
+        return parseIntOpt(v);
+    }
+
+    function has(self, key: str): bool {
+        return lookupQuery(self._raw, key) != null;
+    }
+}
+
+export struct Headers {
+    _raw: str,
+
+    function get(self, name: str): str? {
+        return lookupHeader(self._raw, name);
+    }
+
+    function has(self, name: str): bool {
+        return lookupHeader(self._raw, name) != null;
+    }
+}
+
+export struct JsonBody {
+    _ctx: ptr,
+    _raw: str,
+
+    function isParsed(self): bool {
+        let p = 0;
+        unsafe { p = memRead(self._ctx + 14 * 8); }
+        return p != 0;
+    }
+
+    function raw(self): str {
+        return self._raw;
+    }
+
+    function has(self, key: str): bool {
+        return jsonHasKey(self._raw, key);
+    }
+
+    function str(self, key: str): str? {
+        return jsonGetStr(self._raw, key);
+    }
+
+    function int(self, key: str): i64? {
+        return jsonGetInt(self._raw, key);
+    }
+
+    function bool(self, key: str): bool? {
+        return jsonGetBool(self._raw, key);
+    }
+
+    function field(self, key: str): str? {
+        return jsonGetRaw(self._raw, key);
+    }
+}
+
+export struct Request {
+    method: str,
+    path: str,
+    url: str,
+    rawBody: str,
+    params: Params,
+    query: Query,
+    headers: Headers,
+    body: JsonBody,
+    _ctx: ptr,
+
+    function param(self, name: str): str {
+        return lookupParam(self._ctx, name) ?? "";
+    }
+
+    function header(self, name: str): str? {
+        return lookupHeader(self.headers._raw, name);
+    }
+}
+
+export struct LumoraError {
+    status: i64,
+    message: str,
+    stack: str,
+}
+
+function writeErrorCtx(ctx: ptr, code: i64, msg: str) {
+    let errPtr: ptr = 0 as ptr;
+    unsafe { errPtr = memRead(ctx + 12 * 8) as ptr; }
+    let n = msg.len();
+    if (n > 1000) { n = 1000; }
+    for (const i of 0..n) {
+        unsafe { memWrite8(errPtr + i, msg[i] as i64); }
+    }
+    unsafe {
+        memWrite(ctx + 10 * 8, 1);
+        memWrite(ctx + 11 * 8, code);
+        memWrite(ctx + 13 * 8, n);
+    }
+}
+
+export struct NextFunction {
+    _ctx: ptr,
+
+    function call(self) {
+        unsafe { memWrite(self._ctx + 9 * 8, 1); }
+    }
+
+    function error(self, msg: str) {
+        writeErrorCtx(self._ctx, 500, msg);
+    }
+
+    function fail(self, statusCode: i64, msg: str) {
+        writeErrorCtx(self._ctx, statusCode, msg);
+    }
+}
+
+export struct Response {
+    _ctx: ptr,
+
+    function status(self, code: i64): Response {
+        unsafe { memWrite(self._ctx, code); }
+        return self;
+    }
+
+    function header(self, name: str, val: str): Response {
+        let hdrPtr: ptr = 0 as ptr;
+        let hdrLen = 0;
+        unsafe {
+            hdrPtr = memRead(self._ctx + 3 * 8) as ptr;
+            hdrLen = memRead(self._ctx + 4 * 8);
+        }
+        const line = `${name}: ${val}\r\n`;
+        const n = line.len();
+        if (hdrLen + n < 4090) {
+            for (const i of 0..n) {
+                unsafe { memWrite8(hdrPtr + hdrLen + i, line[i] as i64); }
+            }
+            unsafe { memWrite(self._ctx + 4 * 8, hdrLen + n); }
+        }
+        return self;
+    }
+
+    function set(self, name: str, val: str): Response {
+        return self.header(name, val);
+    }
+
+    function type(self, mime: str): Response {
+        let ctPtr: ptr = 0 as ptr;
+        unsafe { ctPtr = memRead(self._ctx + 7 * 8) as ptr; }
+        let n = mime.len();
+        if (n > 120) { n = 120; }
+        for (const i of 0..n) {
+            unsafe { memWrite8(ctPtr + i, mime[i] as i64); }
+        }
+        unsafe {
+            memWrite(self._ctx + 6 * 8, 4);
+            memWrite(self._ctx + 8 * 8, n);
+        }
+        return self;
+    }
+
+    function _writeBody(self, payload: str, defaultCtKind: i64) {
+        let bodyPtr: ptr = 0 as ptr;
+        let curCt = 0;
+        unsafe {
+            bodyPtr = memRead(self._ctx + 1 * 8) as ptr;
+            curCt = memRead(self._ctx + 6 * 8);
+        }
+        let n = payload.len();
+        if (n > 65000) { n = 65000; }
+        for (const i of 0..n) {
+            unsafe { memWrite8(bodyPtr + i, payload[i] as i64); }
+        }
+        unsafe {
+            memWrite(self._ctx + 2 * 8, n);
+            if (curCt == 0) { memWrite(self._ctx + 6 * 8, defaultCtKind); }
+            memWrite(self._ctx + 5 * 8, 1);
+        }
+    }
+
+    function json(self, payload: str) {
+        self._writeBody(payload, 1);
+    }
+
+    function text(self, payload: str) {
+        self._writeBody(payload, 2);
+    }
+
+    function html(self, payload: str) {
+        self._writeBody(payload, 3);
+    }
+
+    function send(self, payload: str) {
+        self._writeBody(payload, 2);
+    }
+
+    function sendStatus(self, code: i64) {
+        unsafe { memWrite(self._ctx, code); }
+        if (code == 204 || code == 304) {
+            unsafe {
+                memWrite(self._ctx + 2 * 8, 0);
+                memWrite(self._ctx + 5 * 8, 1);
+            }
+            return;
+        }
+        self._writeBody(statusReason(code), 2);
+    }
+
+    function redirect(self, location: str) {
+        self.status(302).header("Location", location)._writeBody("", 0);
+    }
+
+    function throwError(self, msg: str) {
+        writeErrorCtx(self._ctx, 500, msg);
+    }
+
+    function throwStatus(self, code: i64, msg: str) {
+        writeErrorCtx(self._ctx, code, msg);
+    }
+
+    function isSent(self): bool {
+        let s = 0;
+        unsafe { s = memRead(self._ctx + 5 * 8); }
+        return s != 0;
+    }
+}
+
+// ============================================================================
+// Shared In-Memory Collection (safe to capture across route closures!)
+// ============================================================================
+
+function storePushRaw(storeCell: i64, colHash: i64, doc: str): bool {
+    const mp = sync.atomicLoad(storeCell) as ptr;
+    if ((mp as i64) == 0) { return false; }
+    let recCount = 0;
+    let dataUsed = 0;
+    let dataCap = 0;
+    let recCap = 0;
+    let recsPtr: ptr = 0 as ptr;
+    let dataPtr: ptr = 0 as ptr;
+    unsafe {
+        recCount = memRead(mp);
+        dataUsed = memRead(mp + 8);
+        dataCap = memRead(mp + 16);
+        recCap = memRead(mp + 24);
+        recsPtr = memRead(mp + 32) as ptr;
+        dataPtr = memRead(mp + 40) as ptr;
+    }
+    const n = doc.len();
+    if (recCount >= recCap || dataUsed + n > dataCap) { return false; }
+    for (const i of 0..n) {
+        unsafe { memWrite8(dataPtr + dataUsed + i, doc[i] as i64); }
+    }
+    const rOff = recCount * 32;
+    unsafe {
+        memWrite(recsPtr + rOff,      colHash);
+        memWrite(recsPtr + rOff + 8,  dataUsed);
+        memWrite(recsPtr + rOff + 16, n);
+        memWrite(recsPtr + rOff + 24, 1);
+        memWrite(mp, recCount + 1);
+        memWrite(mp + 8, dataUsed + n);
+    }
+    return true;
+}
+
+function readRecordStr(dataPtr: ptr, off: i64, len: i64): str {
+    let sb = StringBuilder.new();
+    for (const i of 0..len) {
+        let b = 0;
+        unsafe { b = memRead8(dataPtr + off + i); }
+        sb.appendByte(b as u8);
+    }
+    return sb.toString();
+}
+
+export struct Collection {
+    _storeCell: i64,
+    _colHash: i64,
+
+    function length(self): i64 {
+        const mp = sync.atomicLoad(self._storeCell) as ptr;
+        if ((mp as i64) == 0) { return 0; }
+        let recCount = 0;
+        let recsPtr: ptr = 0 as ptr;
+        unsafe {
+            recCount = memRead(mp);
+            recsPtr = memRead(mp + 32) as ptr;
+        }
+        let n = 0;
+        for (const i of 0..recCount) {
+            const rOff = i * 32;
+            let h = 0;
+            let alive = 0;
+            unsafe {
+                h = memRead(recsPtr + rOff);
+                alive = memRead(recsPtr + rOff + 24);
+            }
+            if (alive != 0 && h == self._colHash) { n += 1; }
+        }
+        return n;
+    }
+
+    function count(self): i64 {
+        return self.length();
+    }
+
+    function push(self, docJson: str): bool {
+        return storePushRaw(self._storeCell, self._colHash, docJson);
+    }
+
+    function get(self, idx: i64): str? {
+        if (idx < 0) { return null; }
+        const mp = sync.atomicLoad(self._storeCell) as ptr;
+        if ((mp as i64) == 0) { return null; }
+        let recCount = 0;
+        let recsPtr: ptr = 0 as ptr;
+        let dataPtr: ptr = 0 as ptr;
+        unsafe {
+            recCount = memRead(mp);
+            recsPtr = memRead(mp + 32) as ptr;
+            dataPtr = memRead(mp + 40) as ptr;
+        }
+        let seen = 0;
+        for (const i of 0..recCount) {
+            const rOff = i * 32;
+            let h = 0;
+            let off = 0;
+            let rlen = 0;
+            let alive = 0;
+            unsafe {
+                h = memRead(recsPtr + rOff);
+                off = memRead(recsPtr + rOff + 8);
+                rlen = memRead(recsPtr + rOff + 16);
+                alive = memRead(recsPtr + rOff + 24);
+            }
+            if (alive != 0 && h == self._colHash) {
+                if (seen == idx) { return readRecordStr(dataPtr, off, rlen); }
+                seen += 1;
+            }
+        }
+        return null;
+    }
+
+    function findByInt(self, field: str, target: i64): str? {
+        const mp = sync.atomicLoad(self._storeCell) as ptr;
+        if ((mp as i64) == 0) { return null; }
+        let recCount = 0;
+        let recsPtr: ptr = 0 as ptr;
+        let dataPtr: ptr = 0 as ptr;
+        unsafe {
+            recCount = memRead(mp);
+            recsPtr = memRead(mp + 32) as ptr;
+            dataPtr = memRead(mp + 40) as ptr;
+        }
+        for (const i of 0..recCount) {
+            const rOff = i * 32;
+            let h = 0;
+            let off = 0;
+            let rlen = 0;
+            let alive = 0;
+            unsafe {
+                h = memRead(recsPtr + rOff);
+                off = memRead(recsPtr + rOff + 8);
+                rlen = memRead(recsPtr + rOff + 16);
+                alive = memRead(recsPtr + rOff + 24);
+            }
+            if (alive != 0 && h == self._colHash) {
+                const doc = readRecordStr(dataPtr, off, rlen);
+                const fv = jsonGetInt(doc, field);
+                if (fv != null && fv == target) { return doc; }
+            }
+        }
+        return null;
+    }
+
+    function findByStr(self, field: str, target: str): str? {
+        const mp = sync.atomicLoad(self._storeCell) as ptr;
+        if ((mp as i64) == 0) { return null; }
+        let recCount = 0;
+        let recsPtr: ptr = 0 as ptr;
+        let dataPtr: ptr = 0 as ptr;
+        unsafe {
+            recCount = memRead(mp);
+            recsPtr = memRead(mp + 32) as ptr;
+            dataPtr = memRead(mp + 40) as ptr;
+        }
+        for (const i of 0..recCount) {
+            const rOff = i * 32;
+            let h = 0;
+            let off = 0;
+            let rlen = 0;
+            let alive = 0;
+            unsafe {
+                h = memRead(recsPtr + rOff);
+                off = memRead(recsPtr + rOff + 8);
+                rlen = memRead(recsPtr + rOff + 16);
+                alive = memRead(recsPtr + rOff + 24);
+            }
+            if (alive != 0 && h == self._colHash) {
+                const doc = readRecordStr(dataPtr, off, rlen);
+                const fv = jsonGetStr(doc, field);
+                if (fv != null && fv == target) { return doc; }
+            }
+        }
+        return null;
+    }
+
+    function updateByInt(self, field: str, target: i64, newDocJson: str): bool {
+        const mp = sync.atomicLoad(self._storeCell) as ptr;
+        if ((mp as i64) == 0) { return false; }
+        let recCount = 0;
+        let dataUsed = 0;
+        let dataCap = 0;
+        let recsPtr: ptr = 0 as ptr;
+        let dataPtr: ptr = 0 as ptr;
+        unsafe {
+            recCount = memRead(mp);
+            dataUsed = memRead(mp + 8);
+            dataCap = memRead(mp + 16);
+            recsPtr = memRead(mp + 32) as ptr;
+            dataPtr = memRead(mp + 40) as ptr;
+        }
+        for (const i of 0..recCount) {
+            const rOff = i * 32;
+            let h = 0;
+            let off = 0;
+            let rlen = 0;
+            let alive = 0;
+            unsafe {
+                h = memRead(recsPtr + rOff);
+                off = memRead(recsPtr + rOff + 8);
+                rlen = memRead(recsPtr + rOff + 16);
+                alive = memRead(recsPtr + rOff + 24);
+            }
+            if (alive != 0 && h == self._colHash) {
+                const doc = readRecordStr(dataPtr, off, rlen);
+                const fv = jsonGetInt(doc, field);
+                if (fv != null && fv == target) {
+                    const n = newDocJson.len();
+                    if (n <= rlen) {
+                        for (const k of 0..n) {
+                            unsafe { memWrite8(dataPtr + off + k, newDocJson[k] as i64); }
+                        }
+                        unsafe { memWrite(recsPtr + rOff + 16, n); }
+                        return true;
+                    }
+                    if (dataUsed + n > dataCap) { return false; }
+                    for (const k of 0..n) {
+                        unsafe { memWrite8(dataPtr + dataUsed + k, newDocJson[k] as i64); }
+                    }
+                    unsafe {
+                        memWrite(recsPtr + rOff + 8, dataUsed);
+                        memWrite(recsPtr + rOff + 16, n);
+                        memWrite(mp + 8, dataUsed + n);
+                    }
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    function deleteByInt(self, field: str, target: i64): bool {
+        const mp = sync.atomicLoad(self._storeCell) as ptr;
+        if ((mp as i64) == 0) { return false; }
+        let recCount = 0;
+        let recsPtr: ptr = 0 as ptr;
+        let dataPtr: ptr = 0 as ptr;
+        unsafe {
+            recCount = memRead(mp);
+            recsPtr = memRead(mp + 32) as ptr;
+            dataPtr = memRead(mp + 40) as ptr;
+        }
+        for (const i of 0..recCount) {
+            const rOff = i * 32;
+            let h = 0;
+            let off = 0;
+            let rlen = 0;
+            let alive = 0;
+            unsafe {
+                h = memRead(recsPtr + rOff);
+                off = memRead(recsPtr + rOff + 8);
+                rlen = memRead(recsPtr + rOff + 16);
+                alive = memRead(recsPtr + rOff + 24);
+            }
+            if (alive != 0 && h == self._colHash) {
+                const doc = readRecordStr(dataPtr, off, rlen);
+                const fv = jsonGetInt(doc, field);
+                if (fv != null && fv == target) {
+                    unsafe { memWrite(recsPtr + rOff + 24, 0); }
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    function toJsonArray(self): str {
+        const mp = sync.atomicLoad(self._storeCell) as ptr;
+        if ((mp as i64) == 0) { return "[]"; }
+        let recCount = 0;
+        let recsPtr: ptr = 0 as ptr;
+        let dataPtr: ptr = 0 as ptr;
+        unsafe {
+            recCount = memRead(mp);
+            recsPtr = memRead(mp + 32) as ptr;
+            dataPtr = memRead(mp + 40) as ptr;
+        }
+        let sb = StringBuilder.new();
+        sb.appendByte(91); // '['
+        let first = true;
+        for (const i of 0..recCount) {
+            const rOff = i * 32;
+            let h = 0;
+            let off = 0;
+            let rlen = 0;
+            let alive = 0;
+            unsafe {
+                h = memRead(recsPtr + rOff);
+                off = memRead(recsPtr + rOff + 8);
+                rlen = memRead(recsPtr + rOff + 16);
+                alive = memRead(recsPtr + rOff + 24);
+            }
+            if (alive != 0 && h == self._colHash) {
+                if (!first) { sb.appendByte(44); }
+                first = false;
+                for (const k of 0..rlen) {
+                    let b = 0;
+                    unsafe { b = memRead8(dataPtr + off + k); }
+                    sb.appendByte(b as u8);
+                }
+            }
+        }
+        sb.appendByte(93); // ']'
+        return sb.toString();
+    }
+
+    function clear(self) {
+        const mp = sync.atomicLoad(self._storeCell) as ptr;
+        if ((mp as i64) == 0) { return; }
+        let recCount = 0;
+        let recsPtr: ptr = 0 as ptr;
+        unsafe {
+            recCount = memRead(mp);
+            recsPtr = memRead(mp + 32) as ptr;
+        }
+        for (const i of 0..recCount) {
+            const rOff = i * 32;
+            let h = 0;
+            unsafe { h = memRead(recsPtr + rOff); }
+            if (h == self._colHash) {
+                unsafe { memWrite(recsPtr + rOff + 24, 0); }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Built-in Express-style Middleware: json(), cors(), logger()
+// ============================================================================
+
+export function json(): (Request, Response, NextFunction) => void {
+    return (req: Request, res: Response, next: NextFunction) => {
+        if (req.rawBody.len() > 0) {
+            const ct = (req.header("content-type") ?? "").toLower();
+            if (ct.contains("application/json") || ct == "") {
+                if (!jsonValidate(req.rawBody)) {
+                    next.fail(400, "Invalid JSON payload");
+                    return;
+                }
+                unsafe { memWrite(req._ctx + 14 * 8, 1); }
+            }
+        }
+        next.call();
+    };
+}
+
+export function cors(): (Request, Response, NextFunction) => void {
+    return (req: Request, res: Response, next: NextFunction) => {
+        res.header("Access-Control-Allow-Origin", "*")
+           .header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
+           .header("Access-Control-Allow-Headers", "Content-Type,Authorization");
+        if (req.method == "OPTIONS") {
+            res.sendStatus(204);
+            return;
+        }
+        next.call();
+    };
+}
+
+export function logger(): (Request, Response, NextFunction) => void {
+    return (req: Request, res: Response, next: NextFunction) => {
+        println(`[Lumora] ${req.method} ${req.url}`);
+        next.call();
+    };
+}
+
+// ============================================================================
+// Internal HTTP/1.1 & Pipeline Execution Helpers
+// ============================================================================
+
+function resetCtx(ctx: ptr) {
+    unsafe {
+        memWrite(ctx,          200); // statusCode
+        memWrite(ctx + 2 * 8,  0);   // resBodyLen
+        memWrite(ctx + 4 * 8,  0);   // resHdrLen
+        memWrite(ctx + 5 * 8,  0);   // sent
+        memWrite(ctx + 6 * 8,  0);   // ctKind
+        memWrite(ctx + 8 * 8,  0);   // ctLen
+        memWrite(ctx + 9 * 8,  0);   // nextCalled
+        memWrite(ctx + 10 * 8, 0);   // hasError
+        memWrite(ctx + 11 * 8, 500); // errStatus
+        memWrite(ctx + 13 * 8, 0);   // errMsgLen
+        memWrite(ctx + 14 * 8, 0);   // jsonParsed
+        memWrite(ctx + 17 * 8, 0);   // paramLen
+    }
+}
+
+function readErrorFromCtx(ctx: ptr, req: Request): LumoraError {
+    let code = 500;
+    let errPtr: ptr = 0 as ptr;
+    let errLen = 0;
+    unsafe {
+        code = memRead(ctx + 11 * 8);
+        errPtr = memRead(ctx + 12 * 8) as ptr;
+        errLen = memRead(ctx + 13 * 8);
+    }
+    let sb = StringBuilder.new();
+    for (const i of 0..errLen) {
+        let b = 0;
+        unsafe { b = memRead8(errPtr + i); }
+        sb.appendByte(b as u8);
+    }
+    const msg = sb.toString();
+    return LumoraError {
+        status: code,
+        message: msg,
+        stack: `LumoraError(${code}): ${msg}\n    at ${req.method} ${req.url}`,
+    };
+}
+
+function extractPath(fullUrl: str): str {
+    const qPos = fullUrl.indexOf("?");
+    let path = fullUrl;
+    if (qPos != null) { path = fullUrl.slice(0, qPos); }
+    if (path.len() == 0) { return "/"; }
+    return path;
+}
+
+function extractQuery(fullUrl: str): str {
+    const qPos = fullUrl.indexOf("?");
+    if (qPos != null) { return fullUrl.slice(qPos + 1, fullUrl.len()); }
+    return "";
+}
+
+function methodToCode(m: str): i64 {
+    if (m == "GET") { return 1; }
+    if (m == "POST") { return 2; }
+    if (m == "PUT") { return 3; }
+    if (m == "PATCH") { return 4; }
+    if (m == "DELETE") { return 5; }
+    if (m == "HEAD") { return 6; }
+    if (m == "OPTIONS") { return 7; }
+    return 0;
+}
+
+function writeHttp1Response(dst: u8[], ctx: ptr, closeConn: bool): i64 {
+    let status = 200;
+    let bodyPtr: ptr = 0 as ptr;
+    let bodyLen = 0;
+    let hdrPtr: ptr = 0 as ptr;
+    let hdrLen = 0;
+    let ctKind = 0;
+    let ctPtr: ptr = 0 as ptr;
+    let ctLen = 0;
+    unsafe {
+        status = memRead(ctx);
+        bodyPtr = memRead(ctx + 1 * 8) as ptr;
+        bodyLen = memRead(ctx + 2 * 8);
+        hdrPtr = memRead(ctx + 3 * 8) as ptr;
+        hdrLen = memRead(ctx + 4 * 8);
+        ctKind = memRead(ctx + 6 * 8);
+        ctPtr = memRead(ctx + 7 * 8) as ptr;
+        ctLen = memRead(ctx + 8 * 8);
+    }
+
+    let wp = 0;
+    wp = appendStrBytes(dst, wp, "HTTP/1.1 ");
+    wp = appendDecimal(dst, wp, status);
+    dst[wp] = 32; wp += 1;
+    wp = appendStrBytes(dst, wp, statusReason(status));
+    dst[wp] = 13; dst[wp + 1] = 10; wp += 2;
+
+    if (ctKind == 1) {
+        wp = appendStrBytes(dst, wp, "Content-Type: application/json\r\n");
+    } else if (ctKind == 2) {
+        wp = appendStrBytes(dst, wp, "Content-Type: text/plain; charset=utf-8\r\n");
+    } else if (ctKind == 3) {
+        wp = appendStrBytes(dst, wp, "Content-Type: text/html; charset=utf-8\r\n");
+    } else if (ctKind == 4 && ctLen > 0) {
+        wp = appendStrBytes(dst, wp, "Content-Type: ");
+        for (const i of 0..ctLen) {
+            let b = 0;
+            unsafe { b = memRead8(ctPtr + i); }
+            dst[wp] = b as u8;
+            wp += 1;
+        }
+        dst[wp] = 13; dst[wp + 1] = 10; wp += 2;
+    }
+
+    if (hdrLen > 0) {
+        for (const i of 0..hdrLen) {
+            let b = 0;
+            unsafe { b = memRead8(hdrPtr + i); }
+            dst[wp] = b as u8;
+            wp += 1;
+        }
+    }
+
+    wp = appendStrBytes(dst, wp, "Content-Length: ");
+    wp = appendDecimal(dst, wp, bodyLen);
+    dst[wp] = 13; dst[wp + 1] = 10; wp += 2;
+
+    if (closeConn) {
+        wp = appendStrBytes(dst, wp, "Connection: close\r\n");
+    }
+    dst[wp] = 13; dst[wp + 1] = 10; wp += 2;
+
+    if (bodyLen > 0 && wp + bodyLen <= dst.len()) {
+        for (const i of 0..bodyLen) {
+            let b = 0;
+            unsafe { b = memRead8(bodyPtr + i); }
+            dst[wp] = b as u8;
+            wp += 1;
+        }
+    }
+    return wp;
+}
+
+function sendAll(fd: i64, buf: readonly u8[], len: i64): bool {
+    const n0 = net.sendBytes(fd, buf, len);
+    if (n0 == len) { return true; }
+    if (n0 < 0 && n0 != -4 && n0 != -11 && n0 != -35) { return false; }
+    let sent = 0;
+    if (n0 > 0) { sent = n0; }
+    let rem: u8[65500] = [0; 65500];
+    while (sent < len) {
+        const left = len - sent;
+        for (const k of 0..left) { rem[k] = buf[sent + k]; }
+        const m = net.sendBytes(fd, rem, left);
+        if (m == -4 || m == -11 || m == -35) { continue; }
+        if (m <= 0) { return false; }
+        sent += m;
+    }
+    return true;
+}
+
+// ============================================================================
+// Lumora Application
+// ============================================================================
+
+export struct Lumora {
+    _routeHead: (Request, Response) => bool,
+    _mwHead: (Request, Response) => bool,
+    _errHandler: (LumoraError, Request, Response, NextFunction) => void,
+    _hasErrHandler: bool,
+    _initHead: () => void,
+    _storeCell: i64,
+    _host: str,
+    _workers: i64,
+
+    function host(mut self, addr: str) {
+        self._host = addr;
+    }
+
+    function workers(mut self, count: i64) {
+        if (count >= 1) { self._workers = count; }
+    }
+
+    // Create a named in-memory collection that can be safely captured & mutated in routes.
+    function collection(self, name: str): Collection {
+        return Collection {
+            _storeCell: self._storeCell,
+            _colHash: fnv1a64(name),
+        };
+    }
+
+    // Seed an initial JSON document into a named collection before the server starts listening.
+    function seed(mut self, colName: str, docJson: str) {
+        const prev = self._initHead;
+        const cell = self._storeCell;
+        const h = fnv1a64(colName);
+        self._initHead = () => {
+            prev();
+            storePushRaw(cell, h, docJson);
+        };
+    }
+
+    // Register global middleware: `app.use(json())` or `app.use((req, res, next) => { ... next.call(); })`
+    function use(mut self, mw: (Request, Response, NextFunction) => void) {
+        const prev = self._mwHead;
+        self._mwHead = (req: Request, res: Response) => {
+            if (!prev(req, res)) { return false; }
+            let sent = 0;
+            let hasErr = 0;
+            unsafe {
+                sent = memRead(req._ctx + 5 * 8);
+                hasErr = memRead(req._ctx + 10 * 8);
+            }
+            if (sent != 0 || hasErr != 0) { return false; }
+            unsafe { memWrite(req._ctx + 9 * 8, 0); }
+            const next = NextFunction { _ctx: req._ctx };
+            mw(req, res, next);
+            let sentAfter = 0;
+            let errAfter = 0;
+            let called = 0;
+            unsafe {
+                sentAfter = memRead(req._ctx + 5 * 8);
+                errAfter = memRead(req._ctx + 10 * 8);
+                called = memRead(req._ctx + 9 * 8);
+            }
+            if (sentAfter != 0 || errAfter != 0) { return false; }
+            return called != 0;
+        };
+    }
+
+    // Register path-prefixed middleware: `app.usePath("/api", authMiddleware)`
+    function usePath(mut self, prefix: str, mw: (Request, Response, NextFunction) => void) {
+        const prev = self._mwHead;
+        self._mwHead = (req: Request, res: Response) => {
+            if (!prev(req, res)) { return false; }
+            let sent = 0;
+            let hasErr = 0;
+            unsafe {
+                sent = memRead(req._ctx + 5 * 8);
+                hasErr = memRead(req._ctx + 10 * 8);
+            }
+            if (sent != 0 || hasErr != 0) { return false; }
+            if (!req.path.startsWith(prefix)) { return true; }
+            unsafe { memWrite(req._ctx + 9 * 8, 0); }
+            const next = NextFunction { _ctx: req._ctx };
+            mw(req, res, next);
+            let sentAfter = 0;
+            let errAfter = 0;
+            let called = 0;
+            unsafe {
+                sentAfter = memRead(req._ctx + 5 * 8);
+                errAfter = memRead(req._ctx + 10 * 8);
+                called = memRead(req._ctx + 9 * 8);
+            }
+            if (sentAfter != 0 || errAfter != 0) { return false; }
+            return called != 0;
+        };
+    }
+
+    // Register Express-style error-handling middleware:
+    // `app.useError((err: LumoraError, req: Request, res: Response, next: NextFunction) => { ... })`
+    function useError(mut self, handler: (LumoraError, Request, Response, NextFunction) => void) {
+        self._errHandler = handler;
+        self._hasErrHandler = true;
+    }
+
+    function _route(mut self, methodCode: i64, pattern: str, handler: (Request, Response) => void) {
+        const prev = self._routeHead;
+        self._routeHead = (req: Request, res: Response) => {
+            if (prev(req, res)) { return true; }
+            if (methodCode != 0 && methodToCode(req.method) != methodCode) { return false; }
+            if (!matchRoute(pattern, req.path, req._ctx)) { return false; }
+            handler(req, res);
+            return true;
+        };
+    }
+
+    function get(mut self, pattern: str, handler: (Request, Response) => void) {
+        self._route(1, pattern, handler);
+    }
+
+    function post(mut self, pattern: str, handler: (Request, Response) => void) {
+        self._route(2, pattern, handler);
+    }
+
+    function put(mut self, pattern: str, handler: (Request, Response) => void) {
+        self._route(3, pattern, handler);
+    }
+
+    function patch(mut self, pattern: str, handler: (Request, Response) => void) {
+        self._route(4, pattern, handler);
+    }
+
+    function delete(mut self, pattern: str, handler: (Request, Response) => void) {
+        self._route(5, pattern, handler);
+    }
+
+    function head(mut self, pattern: str, handler: (Request, Response) => void) {
+        self._route(6, pattern, handler);
+    }
+
+    function options(mut self, pattern: str, handler: (Request, Response) => void) {
+        self._route(7, pattern, handler);
+    }
+
+    function all(mut self, pattern: str, handler: (Request, Response) => void) {
+        self._route(0, pattern, handler);
+    }
+
+    function _handleRequest(self, req: Request, ctx: ptr) {
+        resetCtx(ctx);
+        const res = Response { _ctx: ctx };
+        const cont = self._mwHead(req, res);
+        let hasErr = 0;
+        let sent = 0;
+        unsafe {
+            hasErr = memRead(ctx + 10 * 8);
+            sent = memRead(ctx + 5 * 8);
+        }
+        if (cont && sent == 0 && hasErr == 0) {
+            const matched = self._routeHead(req, res);
+            unsafe {
+                hasErr = memRead(ctx + 10 * 8);
+                sent = memRead(ctx + 5 * 8);
+            }
+            if (!matched && sent == 0 && hasErr == 0) {
+                res.status(404).json(Json.message(`Cannot ${req.method} ${req.path}`));
+            }
+        }
+        unsafe {
+            hasErr = memRead(ctx + 10 * 8);
+            sent = memRead(ctx + 5 * 8);
+        }
+        if (hasErr != 0 && sent == 0) {
+            const errObj = readErrorFromCtx(ctx, req);
+            if (self._hasErrHandler) {
+                const next = NextFunction { _ctx: ctx };
+                self._errHandler(errObj, req, res, next);
+            } else {
+                res.status(errObj.status).json(Json.message(errObj.message));
+            }
+        }
+    }
+
+    // Start the native kqueue/epoll HTTP/1.1 + HTTP/2 (h2c) server on `port`.
+    function listen(self, port: i64, onReady: () => void) {
+        // Initialize in-memory Collection storage slab (lives for server lifetime)
+        let storeMeta: i64[8] = [0; 8];
+        let storeRecs: i64[4096] = [0; 4096];
+        let storeData: u8[65500] = [0; 65500];
+        unsafe {
+            storeMeta[0] = 0;
+            storeMeta[1] = 0;
+            storeMeta[2] = 65500;
+            storeMeta[3] = 1024;
+            storeMeta[4] = addrOf(storeRecs) as i64;
+            storeMeta[5] = addrOf(storeData) as i64;
+            sync.atomicStore(self._storeCell, addrOf(storeMeta) as i64);
+        }
+        // Populate initial seeded records
+        self._initHead();
+
+        // Preallocated per-request context & I/O buffers (zero per-request heap allocation)
+        let ctxArr: i64[24] = [0; 24];
+        let resBodyBuf: u8[65500] = [0; 65500];
+        let resHdrBuf: u8[4096] = [0; 4096];
+        let ctBuf: u8[128] = [0; 128];
+        let errMsgBuf: u8[1024] = [0; 1024];
+        let paramBuf: u8[4096] = [0; 4096];
+        let ctxPtr: ptr = 0 as ptr;
+        unsafe {
+            ctxPtr = addrOf(ctxArr);
+            ctxArr[1]  = addrOf(resBodyBuf) as i64;
+            ctxArr[3]  = addrOf(resHdrBuf) as i64;
+            ctxArr[7]  = addrOf(ctBuf) as i64;
+            ctxArr[12] = addrOf(errMsgBuf) as i64;
+            ctxArr[16] = addrOf(paramBuf) as i64;
+        }
+
+        let rbuf: u8[65500] = [0; 65500];
+        let wbuf: u8[65500] = [0; 65500];
+        let events: i64[256] = [0; 256];
+
+        const maxFds = 1024;
+        const slotSize = 4096;
+        let carry = Vec<u8>.new();
+        for (const i of 0..(maxFds * slotSize)) { carry.push(0); }
+        let used: i64[1024] = [0; 1024];
+        let proto: i64[1024] = [0; 1024];
+        // Pending HTTP/2 stream body state per fd (supports POST/PUT/PATCH over h2c)
+        let h2PendSid: i64[1024] = [0; 1024];
+        let h2PendHdr = Vec<str>.new();
+        let h2PendBody = Vec<str>.new();
+        for (const i of 0..maxFds) {
+            h2PendHdr.push("");
+            h2PendBody.push("");
+        }
+
+        const srv = net.tcpListenReuse(self._host, port);
+        if (srv < 0) {
+            println(`[Lumora] Failed to bind ${self._host}:${port}`);
+            os.exit(1);
+        }
+        if (net.setNonBlocking(srv) < 0) {
+            println("[Lumora] Failed to set non-blocking mode");
+            os.exit(1);
+        }
+
+        onReady();
+
+        for (const w of 1..self._workers) {
+            const pid = os.fork();
+            if (pid == 0) { break; }
+        }
+
+        const ep = net.epollCreate();
+        if (ep < 0 || net.epollAdd(ep, srv, 1) < 0) {
+            println("[Lumora] Failed to initialize event loop");
+            os.exit(1);
+        }
+
+        let acceptBurst = 64;
+        if (self._workers > 1) { acceptBurst = 1; }
+
+        while (true) {
+            const count = net.epollWait(ep, events, -1);
+            if (count <= 0) { continue; }
+
+            for (const evIdx of 0..count) {
+                const fd = events[evIdx];
+
+                if (fd == srv) {
+                    for (const a of 0..acceptBurst) {
+                        const cli = net.tcpAccept(srv);
+                        if (cli < 0) { break; }
+                        if (cli >= maxFds || net.setNonBlocking(cli) < 0 || net.epollAdd(ep, cli, 1) < 0) {
+                            net.close(cli);
+                            continue;
+                        }
+                        used[cli] = 0;
+                        proto[cli] = 0;
+                        h2PendSid[cli] = 0;
+                        h2PendHdr[cli] = "";
+                        h2PendBody[cli] = "";
+                    }
+                    continue;
+                }
+
+                const n = net.recvBytes(fd, rbuf);
+                if (n == -11 || n == -35 || n == -4) { continue; }
+                if (n <= 0) {
+                    used[fd] = 0; proto[fd] = 0; h2PendSid[fd] = 0;
+                    net.epollDel(ep, fd); net.close(fd);
+                    continue;
+                }
+
+                let total = n;
+                const prev = used[fd];
+                if (prev > 0) {
+                    if (prev + n > 65500) {
+                        used[fd] = 0; proto[fd] = 0; h2PendSid[fd] = 0;
+                        net.epollDel(ep, fd); net.close(fd);
+                        continue;
+                    }
+                    let m = n - 1;
+                    while (m >= 0) { rbuf[prev + m] = rbuf[m]; m -= 1; }
+                    const base = fd * slotSize;
+                    for (const k of 0..prev) { rbuf[k] = carry[base + k]; }
+                    total = prev + n;
+                    used[fd] = 0;
+                }
+
+                let pr = proto[fd];
+                let off = 0;
+                let wpos = 0;
+                if (pr == 0) {
+                    if (total >= 24 && h2IsPreface(rbuf, total)) {
+                        pr = 2;
+                        proto[fd] = 2;
+                        off = 24;
+                        wpos = h2WriteServerSettings(wbuf, 0);
+                    } else if (total >= 4 && net.readU32BE(rbuf, 0) == 0x50524920 && total < 24) {
+                        const base = fd * slotSize;
+                        for (const k of 0..total) { carry[base + k] = rbuf[k]; }
+                        used[fd] = total;
+                        continue;
+                    } else {
+                        pr = 1;
+                        proto[fd] = 1;
+                    }
+                }
+
+                // === HTTP/2 (h2c) Path ===
+                if (pr == 2) {
+                    let alive = true;
+                    while (off + 9 <= total) {
+                        const fLen = ((rbuf[off] as i64) << 16) | ((rbuf[off + 1] as i64) << 8) | (rbuf[off + 2] as i64);
+                        const fType = rbuf[off + 3] as i64;
+                        const fFlags = rbuf[off + 4] as i64;
+                        const sid = net.readU32BE(rbuf, off + 5) & 0x7FFFFFFF;
+                        if (off + 9 + fLen > total) { break; }
+                        const pStart = off + 9;
+                        const pEnd = pStart + fLen;
+                        off = pEnd;
+
+                        if (fType == 4) {
+                            // SETTINGS
+                            if ((fFlags & 1) == 0) {
+                                wpos = h2WriteSettingsAck(wbuf, wpos);
+                            }
+                        } else if (fType == 6) {
+                            // PING -> PING ACK
+                            if ((fFlags & 1) == 0 && fLen == 8) {
+                                net.writeU64BE(wbuf, wpos, 0x0000080601000000);
+                                wbuf[wpos + 8] = 0;
+                                for (const k of 0..8) { wbuf[wpos + 9 + k] = rbuf[pStart + k]; }
+                                wpos += 17;
+                            }
+                        } else if (fType == 7) {
+                            // GOAWAY
+                            alive = false;
+                            break;
+                        } else if (fType == 1) {
+                            // HEADERS
+                            let hStart = pStart;
+                            let hEnd = pEnd;
+                            if ((fFlags & 8) != 0 && hStart < hEnd) {
+                                const padLen = rbuf[hStart] as i64;
+                                hStart += 1;
+                                hEnd -= padLen;
+                            }
+                            if ((fFlags & 32) != 0) { hStart += 5; } // PRIORITY
+                            if (hStart <= hEnd) {
+                                const decoded = h2DecodeHeaderBlock(rbuf, hStart, hEnd);
+                                if ((fFlags & 1) != 0) {
+                                    // END_STREAM: dispatch immediately
+                                    const nl1 = decoded.indexOf("\n") ?? 0;
+                                    const rest1 = decoded.slice(nl1 + 1, decoded.len());
+                                    const nl2 = rest1.indexOf("\n") ?? 0;
+                                    const meth = decoded.slice(0, nl1);
+                                    const fullUrl = rest1.slice(0, nl2);
+                                    const hdrs = rest1.slice(nl2 + 1, rest1.len());
+                                    const req = Request {
+                                        method: meth,
+                                        path: extractPath(fullUrl),
+                                        url: fullUrl,
+                                        rawBody: "",
+                                        params: Params { _ctx: ctxPtr },
+                                        query: Query { _raw: extractQuery(fullUrl) },
+                                        headers: Headers { _raw: hdrs },
+                                        body: JsonBody { _ctx: ctxPtr, _raw: "" },
+                                        _ctx: ctxPtr,
+                                    };
+                                    self._handleRequest(req, ctxPtr);
+                                    wpos = h2EncodeResponse(wbuf, wpos, sid, ctxPtr);
+                                    if (wpos > 40000) {
+                                        if (!sendAll(fd, wbuf, wpos)) { alive = false; break; }
+                                        wpos = 0;
+                                    }
+                                } else {
+                                    h2PendSid[fd] = sid;
+                                    h2PendHdr[fd] = decoded;
+                                    h2PendBody[fd] = "";
+                                }
+                            }
+                        } else if (fType == 0) {
+                            // DATA
+                            let dStart = pStart;
+                            let dEnd = pEnd;
+                            if ((fFlags & 8) != 0 && dStart < dEnd) {
+                                const padLen = rbuf[dStart] as i64;
+                                dStart += 1;
+                                dEnd -= padLen;
+                            }
+                            if (sid == h2PendSid[fd] && dStart <= dEnd) {
+                                const chunk = bytesToStr(rbuf, dStart, dEnd);
+                                h2PendBody[fd] = h2PendBody[fd] + chunk;
+                                if ((fFlags & 1) != 0) {
+                                    const decoded = h2PendHdr[fd];
+                                    const nl1 = decoded.indexOf("\n") ?? 0;
+                                    const rest1 = decoded.slice(nl1 + 1, decoded.len());
+                                    const nl2 = rest1.indexOf("\n") ?? 0;
+                                    const meth = decoded.slice(0, nl1);
+                                    const fullUrl = rest1.slice(0, nl2);
+                                    const hdrs = rest1.slice(nl2 + 1, rest1.len());
+                                    const req = Request {
+                                        method: meth,
+                                        path: extractPath(fullUrl),
+                                        url: fullUrl,
+                                        rawBody: h2PendBody[fd],
+                                        params: Params { _ctx: ctxPtr },
+                                        query: Query { _raw: extractQuery(fullUrl) },
+                                        headers: Headers { _raw: hdrs },
+                                        body: JsonBody { _ctx: ctxPtr, _raw: h2PendBody[fd] },
+                                        _ctx: ctxPtr,
+                                    };
+                                    h2PendSid[fd] = 0;
+                                    h2PendHdr[fd] = "";
+                                    h2PendBody[fd] = "";
+                                    self._handleRequest(req, ctxPtr);
+                                    wpos = h2EncodeResponse(wbuf, wpos, sid, ctxPtr);
+                                    if (wpos > 40000) {
+                                        if (!sendAll(fd, wbuf, wpos)) { alive = false; break; }
+                                        wpos = 0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (wpos > 0 && alive) {
+                        if (!sendAll(fd, wbuf, wpos)) { alive = false; }
+                    }
+                    if (!alive) {
+                        used[fd] = 0; proto[fd] = 0; h2PendSid[fd] = 0;
+                        net.epollDel(ep, fd); net.close(fd);
+                    } else if (off < total) {
+                        const rem = total - off;
+                        if (rem > slotSize) {
+                            used[fd] = 0; proto[fd] = 0; h2PendSid[fd] = 0;
+                            net.epollDel(ep, fd); net.close(fd);
+                        } else {
+                            const base = fd * slotSize;
+                            for (const k of 0..rem) { carry[base + k] = rbuf[off + k]; }
+                            used[fd] = rem;
+                        }
+                    }
+                    continue;
+                }
+
+                // === HTTP/1.1 Keep-Alive + Pipelined Request Loop ===
+                let closeAfter = false;
+                while (off < total) {
+                    const hdrEnd = net.findHeaderEnd(rbuf, off, total);
+                    if (hdrEnd < 0) { break; }
+                    const contentLen = parseContentLengthBytes(rbuf, off, hdrEnd);
+                    const reqEnd = hdrEnd + contentLen;
+                    if (reqEnd > total) { break; }
+
+                    // Parse request line: "METHOD /url HTTP/1.1\r\n"
+                    let lineEnd = off;
+                    while (lineEnd < hdrEnd && rbuf[lineEnd] != 13 && rbuf[lineEnd] != 10) { lineEnd += 1; }
+                    let sp1 = off;
+                    while (sp1 < lineEnd && rbuf[sp1] != 32) { sp1 += 1; }
+                    let sp2 = sp1 + 1;
+                    while (sp2 < lineEnd && rbuf[sp2] != 32) { sp2 += 1; }
+
+                    const method = bytesToStr(rbuf, off, sp1);
+                    let fullUrl = "/";
+                    if (sp2 > sp1 + 1) { fullUrl = bytesToStr(rbuf, sp1 + 1, sp2); }
+                    let hdrStart = lineEnd;
+                    if (hdrStart < hdrEnd && rbuf[hdrStart] == 13) { hdrStart += 1; }
+                    if (hdrStart < hdrEnd && rbuf[hdrStart] == 10) { hdrStart += 1; }
+                    let hdrStop = hdrEnd - 4;
+                    if (hdrStop < hdrStart) { hdrStop = hdrStart; }
+                    const rawHeaders = bytesToStr(rbuf, hdrStart, hdrStop);
+                    const rawBody = bytesToStr(rbuf, hdrEnd, reqEnd);
+                    const isClose = hasConnectionClose(rbuf, off, hdrEnd);
+
+                    const req = Request {
+                        method: method,
+                        path: extractPath(fullUrl),
+                        url: fullUrl,
+                        rawBody: rawBody,
+                        params: Params { _ctx: ctxPtr },
+                        query: Query { _raw: extractQuery(fullUrl) },
+                        headers: Headers { _raw: rawHeaders },
+                        body: JsonBody { _ctx: ctxPtr, _raw: rawBody },
+                        _ctx: ctxPtr,
+                    };
+                    self._handleRequest(req, ctxPtr);
+
+                    const respLen = writeHttp1Response(wbuf, ctxPtr, isClose);
+                    if (!sendAll(fd, wbuf, respLen)) {
+                        closeAfter = true;
+                        break;
+                    }
+                    off = reqEnd;
+                    if (isClose) {
+                        closeAfter = true;
+                        break;
+                    }
+                }
+
+                if (closeAfter) {
+                    used[fd] = 0; proto[fd] = 0;
+                    net.epollDel(ep, fd); net.close(fd);
+                } else if (off < total) {
+                    const rem = total - off;
+                    if (rem > slotSize) {
+                        used[fd] = 0; proto[fd] = 0;
+                        net.epollDel(ep, fd); net.close(fd);
+                    } else {
+                        const base = fd * slotSize;
+                        for (const k of 0..rem) { carry[base + k] = rbuf[off + k]; }
+                        used[fd] = rem;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Express-style factory: `let app = lumora();`
+export function lumora(): Lumora {
+    return Lumora {
+        _routeHead: (req: Request, res: Response) => false,
+        _mwHead: (req: Request, res: Response) => true,
+        _errHandler: (err: LumoraError, req: Request, res: Response, next: NextFunction) => {
+            res.status(err.status).json(Json.message(err.message));
+        },
+        _hasErrHandler: false,
+        _initHead: () => {},
+        _storeCell: sync.atomicNew(0),
+        _host: "127.0.0.1",
+        _workers: 1,
+    };
+}

@@ -1,0 +1,364 @@
+// std/lumora/src/router.lm — Express-style path matching (:param, *), URL decoding,
+// query & header parsing, and HTTP status/framing helpers.
+import * as net from "net";
+
+export function hexVal(b: u8): i64 {
+    if (b >= 48 && b <= 57) { return (b as i64) - 48; }
+    if (b >= 65 && b <= 70) { return (b as i64) - 55; }
+    if (b >= 97 && b <= 102) { return (b as i64) - 87; }
+    return -1;
+}
+
+export function urlDecode(s: str): str {
+    const n = s.len();
+    let needs = false;
+    for (const i of 0..n) {
+        if (s[i] == 37 || s[i] == 43) { needs = true; break; }
+    }
+    if (!needs) { return s; }
+    let sb = StringBuilder.new();
+    let i = 0;
+    while (i < n) {
+        const b = s[i];
+        if (b == 43) {
+            sb.appendByte(32);
+            i += 1;
+        } else if (b == 37 && i + 2 < n) {
+            const hi = hexVal(s[i + 1]);
+            const lo = hexVal(s[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                sb.appendByte(((hi << 4) | lo) as u8);
+                i += 3;
+            } else {
+                sb.appendByte(b);
+                i += 1;
+            }
+        } else {
+            sb.appendByte(b);
+            i += 1;
+        }
+    }
+    return sb.toString();
+}
+
+export function parseIntOpt(s: str): i64? {
+    const trimmed = s.trim();
+    if (trimmed.len() == 0) { return null; }
+    const r = i64.parse(trimmed);
+    switch (r) {
+        case ok(v): { return v; }
+        case err(_): { return null; }
+    }
+}
+
+export function stripTrailingSlash(path: str): str {
+    let n = path.len();
+    while (n > 1 && path[n - 1] == 47) { n -= 1; }
+    if (n == path.len()) { return path; }
+    return path.slice(0, n);
+}
+
+// Match an Express route pattern (e.g. "/api/users/:id", "/files/*") against a request path.
+// Captures matched params into `outParams` as `"name=val\n..."` written into paramBuf via ctx.
+// ctx layout (i64[24] at ctxPtr):
+//   [16] = paramBufPtr, [17] = paramLen
+export function matchRoute(pattern: str, reqPath: str, ctx: ptr): bool {
+    const pat = stripTrailingSlash(pattern);
+    const pth = stripTrailingSlash(reqPath);
+
+    // Fast path: static pattern with no ':' and no '*'
+    if (!pat.contains(":") && !pat.contains("*")) {
+        if (pat == pth) {
+            unsafe { memWrite(ctx + 17 * 8, 0); }
+            return true;
+        }
+        return false;
+    }
+
+    const patSegs = pat.split("/");
+    const pthSegs = pth.split("/");
+    const patN = patSegs.len();
+    const pthN = pthSegs.len();
+
+    let paramBufPtr: ptr = 0 as ptr;
+    unsafe { paramBufPtr = memRead(ctx + 16 * 8) as ptr; }
+    let wpos = 0;
+
+    let i = 0;
+    while (i < patN) {
+        const ps = patSegs[i];
+        if (ps == "*") {
+            // Wildcard matches remainder of path
+            let rest = StringBuilder.new();
+            for (const j of i..pthN) {
+                if (j > i) { rest.appendByte(47); }
+                rest.append(pthSegs[j]);
+            }
+            const rv = urlDecode(rest.toString());
+            if (wpos + 2 + rv.len() + 1 < 4096) {
+                unsafe {
+                    memWrite8(paramBufPtr + wpos, 42); wpos += 1; // '*'
+                    memWrite8(paramBufPtr + wpos, 61); wpos += 1; // '='
+                    for (const k of 0..rv.len()) {
+                        memWrite8(paramBufPtr + wpos, rv[k] as i64);
+                        wpos += 1;
+                    }
+                    memWrite8(paramBufPtr + wpos, 10); wpos += 1; // '\n'
+                }
+            }
+            unsafe { memWrite(ctx + 17 * 8, wpos); }
+            return true;
+        }
+        if (i >= pthN) { return false; }
+        const vs = pthSegs[i];
+        if (ps.len() > 0 && ps[0] == 58) {
+            // Dynamic :param segment
+            if (vs.len() == 0) { return false; }
+            const kName = ps.slice(1, ps.len());
+            const vDec = urlDecode(vs);
+            if (wpos + kName.len() + 1 + vDec.len() + 1 < 4096) {
+                unsafe {
+                    for (const k of 0..kName.len()) {
+                        memWrite8(paramBufPtr + wpos, kName[k] as i64);
+                        wpos += 1;
+                    }
+                    memWrite8(paramBufPtr + wpos, 61); wpos += 1;
+                    for (const k of 0..vDec.len()) {
+                        memWrite8(paramBufPtr + wpos, vDec[k] as i64);
+                        wpos += 1;
+                    }
+                    memWrite8(paramBufPtr + wpos, 10); wpos += 1;
+                }
+            }
+        } else if (ps != vs) {
+            return false;
+        }
+        i += 1;
+    }
+
+    if (pthN != patN) { return false; }
+    unsafe { memWrite(ctx + 17 * 8, wpos); }
+    return true;
+}
+
+export function lookupParam(ctx: ptr, key: str): str? {
+    let paramBufPtr: ptr = 0 as ptr;
+    let pLen = 0;
+    unsafe {
+        paramBufPtr = memRead(ctx + 16 * 8) as ptr;
+        pLen = memRead(ctx + 17 * 8);
+    }
+    if (pLen <= 0) { return null; }
+    const kLen = key.len();
+    let i = 0;
+    while (i < pLen) {
+        let eq = i;
+        while (eq < pLen) {
+            let b = 0;
+            unsafe { b = memRead8(paramBufPtr + eq); }
+            if (b == 61 || b == 10) { break; }
+            eq += 1;
+        }
+        let nl = eq;
+        while (nl < pLen) {
+            let b = 0;
+            unsafe { b = memRead8(paramBufPtr + nl); }
+            if (b == 10) { break; }
+            nl += 1;
+        }
+        if (eq - i == kLen) {
+            let same = true;
+            for (const j of 0..kLen) {
+                let b = 0;
+                unsafe { b = memRead8(paramBufPtr + i + j); }
+                if (b != (key[j] as i64)) { same = false; break; }
+            }
+            if (same) {
+                let sb = StringBuilder.new();
+                for (const j of (eq + 1)..nl) {
+                    let b = 0;
+                    unsafe { b = memRead8(paramBufPtr + j); }
+                    sb.appendByte(b as u8);
+                }
+                return sb.toString();
+            }
+        }
+        i = nl + 1;
+    }
+    return null;
+}
+
+export function lookupQuery(rawQuery: str, key: str): str? {
+    if (rawQuery.len() == 0) { return null; }
+    const pairs = rawQuery.split("&");
+    for (const i of 0..pairs.len()) {
+        const pair = pairs[i];
+        const eq = pair.indexOf("=");
+        if (eq != null) {
+            const k = urlDecode(pair.slice(0, eq));
+            if (k == key) {
+                return urlDecode(pair.slice(eq + 1, pair.len()));
+            }
+        } else if (urlDecode(pair) == key) {
+            return "";
+        }
+    }
+    return null;
+}
+
+export function lookupHeader(rawHeaders: str, name: str): str? {
+    if (rawHeaders.len() == 0) { return null; }
+    const needle = name.toLower();
+    const lines = rawHeaders.split("\r\n");
+    for (const i of 0..lines.len()) {
+        const line = lines[i];
+        const col = line.indexOf(":");
+        if (col != null) {
+            const k = line.slice(0, col).trim().toLower();
+            if (k == needle) {
+                return line.slice(col + 1, line.len()).trim();
+            }
+        }
+    }
+    return null;
+}
+
+// Extract Content-Length from raw HTTP/1.1 header bytes [start..hdrEnd). Returns 0 if absent.
+export function parseContentLengthBytes(buf: readonly u8[], start: i64, hdrEnd: i64): i64 {
+    let i = start;
+    while (i < hdrEnd) {
+        if (buf[i] == 10 && i + 16 < hdrEnd) {
+            // Check "content-length:" (case-insensitive)
+            if ((buf[i + 1] | 32) == 99 && (buf[i + 2] | 32) == 111 &&
+                (buf[i + 3] | 32) == 110 && (buf[i + 4] | 32) == 116 &&
+                (buf[i + 5] | 32) == 101 && (buf[i + 6] | 32) == 110 &&
+                (buf[i + 7] | 32) == 116 && buf[i + 8] == 45 &&
+                (buf[i + 9] | 32) == 108 && (buf[i + 10] | 32) == 101 &&
+                (buf[i + 11] | 32) == 110 && (buf[i + 12] | 32) == 103 &&
+                (buf[i + 13] | 32) == 116 && (buf[i + 14] | 32) == 104 &&
+                buf[i + 15] == 58) {
+                let p = i + 16;
+                while (p < hdrEnd && (buf[p] == 32 || buf[p] == 9)) { p += 1; }
+                let val = 0;
+                while (p < hdrEnd) {
+                    const d = (buf[p] as i64) - 48;
+                    if (d < 0 || d > 9) { break; }
+                    val = val * 10 + d;
+                    p += 1;
+                }
+                return val;
+            }
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+export function statusReason(code: i64): str {
+    if (code == 200) { return "OK"; }
+    if (code == 201) { return "Created"; }
+    if (code == 202) { return "Accepted"; }
+    if (code == 204) { return "No Content"; }
+    if (code == 301) { return "Moved Permanently"; }
+    if (code == 302) { return "Found"; }
+    if (code == 304) { return "Not Modified"; }
+    if (code == 307) { return "Temporary Redirect"; }
+    if (code == 308) { return "Permanent Redirect"; }
+    if (code == 400) { return "Bad Request"; }
+    if (code == 401) { return "Unauthorized"; }
+    if (code == 403) { return "Forbidden"; }
+    if (code == 404) { return "Not Found"; }
+    if (code == 405) { return "Method Not Allowed"; }
+    if (code == 409) { return "Conflict"; }
+    if (code == 413) { return "Payload Too Large"; }
+    if (code == 415) { return "Unsupported Media Type"; }
+    if (code == 422) { return "Unprocessable Entity"; }
+    if (code == 429) { return "Too Many Requests"; }
+    if (code == 500) { return "Internal Server Error"; }
+    if (code == 501) { return "Not Implemented"; }
+    if (code == 502) { return "Bad Gateway"; }
+    if (code == 503) { return "Service Unavailable"; }
+    return "OK";
+}
+
+export function bytesToStr(buf: readonly u8[], start: i64, end: i64): str {
+    if (end <= start) { return ""; }
+    let sb = StringBuilder.new();
+    for (const i of start..end) { sb.appendByte(buf[i]); }
+    return sb.toString();
+}
+
+export function appendStrBytes(dst: u8[], wpos: i64, s: str): i64 {
+    const n = s.len();
+    let wp = wpos;
+    for (const i of 0..n) {
+        dst[wp] = s[i];
+        wp += 1;
+    }
+    return wp;
+}
+
+export function appendDecimal(dst: u8[], wpos: i64, val: i64): i64 {
+    if (val < 10) {
+        dst[wpos] = (48 + val) as u8;
+        return wpos + 1;
+    }
+    let tmp: u8[20] = [0; 20];
+    let n = 0;
+    let x = val;
+    while (x > 0) {
+        tmp[n] = (48 + (x % 10)) as u8;
+        x = x / 10;
+        n += 1;
+    }
+    let out = wpos;
+    while (n > 0) {
+        n -= 1;
+        dst[out] = tmp[n];
+        out += 1;
+    }
+    return out;
+}
+
+export function fnv1a64(s: str): i64 {
+    let h1: i64 = 5381;
+    let h2: i64 = 2166136261 % 1000000009;
+    const n = s.len();
+    for (const i of 0..n) {
+        const b = s[i] as i64;
+        h1 = (h1 * 131 + b) % 1000000007;
+        h2 = ((h2 ^ b) * 16777619) % 1000000009;
+    }
+    return (h1 << 31) | h2;
+}
+
+// Inspect one framed HTTP/1.1 request for a "Connection: close" token (self-contained, zero external deps).
+function hasCloseToken(buf: readonly u8[], start: i64, end: i64): bool {
+    let pos = start;
+    while (pos < end) {
+        while (pos < end && (buf[pos] == 32 || buf[pos] == 9)) { pos += 1; }
+        const token = pos;
+        while (pos < end && buf[pos] != 44 && buf[pos] != 13 && buf[pos] != 10) {
+            pos += 1;
+        }
+        let stop = pos;
+        while (stop > token && (buf[stop - 1] == 32 || buf[stop - 1] == 9)) { stop -= 1; }
+        if (stop - token == 5 && (net.readU32BE(buf, token) | 0x20202020) == 0x636C6F73
+            && (buf[token + 4] | 32) == 101) { return true; }
+        if (pos == end || buf[pos] != 44) { return false; }
+        pos += 1;
+    }
+    return false;
+}
+
+export function hasConnectionClose(buf: readonly u8[], start: i64, end: i64): bool {
+    let i = start + 13;
+    while (i < end - 20) {
+        if (buf[i] == 10 && buf[i + 11] == 58
+            && (net.readU64BE(buf, i + 1) | 0x2020202020202020) == 0x636F6E6E65637469
+            && (buf[i + 9] | 32) == 111 && (buf[i + 10] | 32) == 110
+            && hasCloseToken(buf, i + 12, end)) { return true; }
+        i += 1;
+    }
+    return false;
+}

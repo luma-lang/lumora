@@ -1,0 +1,215 @@
+// std/lumora/src/json.lm — Lightweight, zero-dependency JSON escaping, validation & extraction.
+
+export function jsonEscape(s: str): str {
+    const n = s.len();
+    let needsEscape = false;
+    for (const i of 0..n) {
+        const b = s[i];
+        if (b == 34 || b == 92 || b < 32) {
+            needsEscape = true;
+            break;
+        }
+    }
+    if (!needsEscape) { return s; }
+
+    let sb = StringBuilder.new();
+    for (const i of 0..n) {
+        const b = s[i];
+        if (b == 34) { sb.append("\\\""); }
+        else if (b == 92) { sb.append("\\\\"); }
+        else if (b == 10) { sb.append("\\n"); }
+        else if (b == 13) { sb.append("\\r"); }
+        else if (b == 9) { sb.append("\\t"); }
+        else if (b == 8) { sb.append("\\b"); }
+        else if (b == 12) { sb.append("\\f"); }
+        else if (b < 32) { sb.append(" "); }
+        else { sb.appendByte(b); }
+    }
+    return sb.toString();
+}
+
+function isWs(b: u8): bool {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+function skipWs(s: str, pos: i64): i64 {
+    const n = s.len();
+    let i = pos;
+    while (i < n && isWs(s[i])) { i += 1; }
+    return i;
+}
+
+// Advance past a JSON string literal starting at the opening '"' (pos).
+// Returns index right after the closing '"', or -1 if unterminated.
+function skipJsonString(s: str, pos: i64): i64 {
+    const n = s.len();
+    if (pos >= n || s[pos] != 34) { return -1; }
+    let i = pos + 1;
+    while (i < n) {
+        const b = s[i];
+        if (b == 92) {
+            i += 2;
+            continue;
+        }
+        if (b == 34) { return i + 1; }
+        i += 1;
+    }
+    return -1;
+}
+
+// Decode a JSON string literal starting at the opening '"' (pos).
+function readJsonString(s: str, pos: i64): str? {
+    const n = s.len();
+    if (pos >= n || s[pos] != 34) { return null; }
+    let sb = StringBuilder.new();
+    let i = pos + 1;
+    while (i < n) {
+        const b = s[i];
+        if (b == 34) { return sb.toString(); }
+        if (b == 92) {
+            if (i + 1 >= n) { return null; }
+            const esc = s[i + 1];
+            if (esc == 34) { sb.appendByte(34); }
+            else if (esc == 92) { sb.appendByte(92); }
+            else if (esc == 47) { sb.appendByte(47); }
+            else if (esc == 110) { sb.appendByte(10); }
+            else if (esc == 114) { sb.appendByte(13); }
+            else if (esc == 116) { sb.appendByte(9); }
+            else if (esc == 98) { sb.appendByte(8); }
+            else if (esc == 102) { sb.appendByte(12); }
+            else { sb.appendByte(esc); }
+            i += 2;
+            continue;
+        }
+        sb.appendByte(b);
+        i += 1;
+    }
+    return null;
+}
+
+// Skip any JSON value starting at pos; returns index right after value, or -1 on error.
+function skipJsonValue(s: str, pos: i64): i64 {
+    const n = s.len();
+    let i = skipWs(s, pos);
+    if (i >= n) { return -1; }
+    const b = s[i];
+    if (b == 34) { return skipJsonString(s, i); }
+    if (b == 123 || b == 91) {
+        let depth = 0;
+        while (i < n) {
+            const c = s[i];
+            if (c == 34) {
+                i = skipJsonString(s, i);
+                if (i < 0) { return -1; }
+                continue;
+            }
+            if (c == 123 || c == 91) { depth += 1; }
+            else if (c == 125 || c == 93) {
+                depth -= 1;
+                if (depth == 0) { return i + 1; }
+            }
+            i += 1;
+        }
+        return -1;
+    }
+    while (i < n) {
+        const c = s[i];
+        if (c == 44 || c == 125 || c == 93 || isWs(c)) { break; }
+        i += 1;
+    }
+    return i;
+}
+
+// Validate basic JSON object or array structure (balanced delimiters & valid string quotes).
+export function jsonValidate(raw: str): bool {
+    const n = raw.len();
+    let i = skipWs(raw, 0);
+    if (i >= n) { return false; }
+    const first = raw[i];
+    if (first != 123 && first != 91) { return false; }
+    const end = skipJsonValue(raw, i);
+    if (end < 0) { return false; }
+    const tail = skipWs(raw, end);
+    return tail == n;
+}
+
+// Find the value start offset for a top-level key in a JSON object `{ ... }`.
+// Returns -1 if not found.
+function findFieldValPos(raw: str, key: str): i64 {
+    const n = raw.len();
+    let i = skipWs(raw, 0);
+    if (i >= n || raw[i] != 123) { return -1; }
+    i += 1;
+    while (i < n) {
+        i = skipWs(raw, i);
+        if (i >= n || raw[i] == 125) { return -1; }
+        if (raw[i] == 44) {
+            i += 1;
+            continue;
+        }
+        if (raw[i] != 34) { return -1; }
+        const kEnd = skipJsonString(raw, i);
+        if (kEnd < 0) { return -1; }
+        const curKey = readJsonString(raw, i) ?? "";
+        i = skipWs(raw, kEnd);
+        if (i >= n || raw[i] != 58) { return -1; }
+        i = skipWs(raw, i + 1);
+        if (curKey == key) { return i; }
+        i = skipJsonValue(raw, i);
+        if (i < 0) { return -1; }
+    }
+    return -1;
+}
+
+export function jsonHasKey(raw: str, key: str): bool {
+    return findFieldValPos(raw, key) >= 0;
+}
+
+export function jsonGetStr(raw: str, key: str): str? {
+    const pos = findFieldValPos(raw, key);
+    if (pos < 0 || pos >= raw.len()) { return null; }
+    if (raw[pos] != 34) { return null; }
+    return readJsonString(raw, pos);
+}
+
+export function jsonGetInt(raw: str, key: str): i64? {
+    const pos = findFieldValPos(raw, key);
+    if (pos < 0 || pos >= raw.len()) { return null; }
+    let i = pos;
+    const n = raw.len();
+    let neg = false;
+    if (raw[i] == 45) {
+        neg = true;
+        i += 1;
+    }
+    if (i >= n) { return null; }
+    let val = 0;
+    let digits = 0;
+    while (i < n) {
+        const d = (raw[i] as i64) - 48;
+        if (d < 0 || d > 9) { break; }
+        val = val * 10 + d;
+        digits += 1;
+        i += 1;
+    }
+    if (digits == 0) { return null; }
+    if (neg) { return -val; }
+    return val;
+}
+
+export function jsonGetBool(raw: str, key: str): bool? {
+    const pos = findFieldValPos(raw, key);
+    if (pos < 0) { return null; }
+    const n = raw.len();
+    if (pos + 4 <= n && raw.slice(pos, pos + 4) == "true") { return true; }
+    if (pos + 5 <= n && raw.slice(pos, pos + 5) == "false") { return false; }
+    return null;
+}
+
+export function jsonGetRaw(raw: str, key: str): str? {
+    const pos = findFieldValPos(raw, key);
+    if (pos < 0) { return null; }
+    const end = skipJsonValue(raw, pos);
+    if (end < 0) { return null; }
+    return raw.slice(pos, end);
+}
