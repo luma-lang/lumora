@@ -1,0 +1,23 @@
+import { envInt, json, jsonObj, lumora, router } from "lumora";
+
+function main() {
+    let app = lumora();
+    app.http3(false);
+    app.use(json());
+    app.get("/health", (req, res) => {
+        res.text("ready");
+    });
+
+    let users = router();
+    users.get("/:id", (req, res) => {
+        const id = req.params.int("id") ?? -1;
+        const page = req.query.int("page") ?? 1;
+        res.json(jsonObj().int("id", id).int("page", page).build());
+    });
+    users.post("/", (req, res) => {
+        const name = req.body.str("name") ?? "";
+        res.status(201).json(jsonObj().str("name", name).build());
+    });
+    app.useRouter("/users", users);
+    app.listenOn("127.0.0.1", envInt("PORT", 0), () => {});
+}

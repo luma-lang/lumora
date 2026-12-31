@@ -1,0 +1,45 @@
+import { isPrivateIp, isPublicIp, jsonObj, lumora, normalizeBindHost, parseIpv4 } from "../src/lib";
+import { jsonGetInt, jsonGetStr, jsonGetBool, jsonHasKey } from "../src/json";
+import { joinRoutePath, lookupQuery } from "../src/router";
+
+@test
+function appSettings() {
+    let app = lumora();
+    app.host(" localhost ");
+    assert(app.getHost() == "127.0.0.1");
+    assert(normalizeBindHost("::") == "0.0.0.0");
+    assert(!app.enabled("trust proxy"));
+    app.enable("trust proxy");
+    assert(app.enabled("trust proxy"));
+    app.disable("trust proxy");
+    assert(!app.enabled("trust proxy"));
+}
+
+@test
+function ipClassification() {
+    assert(isPrivateIp("127.0.0.1"));
+    assert(isPrivateIp("172.16.0.1"));
+    assert(isPrivateIp("172.31.255.255"));
+    assert(isPublicIp("172.32.0.1"));
+    assert(parseIpv4("1.2.3.256") == -1);
+    assert(!isPrivateIp("1.2.3"));
+    assert(!isPublicIp("1.2.3"));
+}
+
+@test
+function routesAndQueries() {
+    assert(joinRoutePath("/users/", "/:id") == "/users/:id");
+    assert(joinRoutePath("/users", "/") == "/users");
+    assert((lookupQuery("userId=8&id=42&page=2", "id") ?? "") == "42");
+    assert(lookupQuery("userId=8", "id") == null);
+}
+
+@test
+function jsonFields() {
+    const obj = jsonObj().int("id", -7).str("name", "Ada").bool("active", true).nullField("team").build();
+    assert((jsonGetInt(obj, "id") ?? 0) == -7);
+    assert((jsonGetStr(obj, "name") ?? "") == "Ada");
+    assert(jsonGetBool(obj, "active") ?? false);
+    assert(jsonHasKey(obj, "team"));
+    assert(!jsonHasKey(obj, "missing"));
+}
