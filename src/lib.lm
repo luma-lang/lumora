@@ -353,6 +353,114 @@ export struct Locals {
     function has(self, key: str): bool { return self.get(key) != null; }
 }
 
+function formatIpv4(ip32: i64): str {
+    if (ip32 < 0) { return "127.0.0.1"; }
+    const b0 = ip32 & 255;
+    const b1 = (ip32 >> 8) & 255;
+    const b2 = (ip32 >> 16) & 255;
+    const b3 = (ip32 >> 24) & 255;
+    return `${b0}.${b1}.${b2}.${b3}`;
+}
+
+export function normalizeBindHost(addr: str): str {
+    const s = addr.trim();
+    if (s.len() == 0 || s == "*" || s == "any" || s == "::" || s == "0.0.0.0") {
+        return "0.0.0.0";
+    }
+    if (s.toLower() == "localhost") {
+        return "127.0.0.1";
+    }
+    return s;
+}
+
+// Parse strict dotted-quad IPv4 into packed u32 (b0 | b1<<8 | b2<<16 | b3<<24), or -1 if invalid.
+export function parseIpv4(ip: str): i64 {
+    const s = ip.trim();
+    const n = s.len();
+    if (n < 7 || n > 15) { return -1; }
+    let res = 0;
+    let cur = 0;
+    let digits = 0;
+    let dots = 0;
+    for (const i of 0..n) {
+        const c = s[i] as i64;
+        if (c == 46) {
+            if (digits == 0 || cur > 255 || dots >= 3) { return -1; }
+            res = res | (cur << (dots * 8));
+            cur = 0;
+            digits = 0;
+            dots += 1;
+        } else if (c >= 48 && c <= 57) {
+            cur = cur * 10 + (c - 48);
+            digits += 1;
+            if (digits > 3 || cur > 255) { return -1; }
+        } else {
+            return -1;
+        }
+    }
+    if (dots != 3 || digits == 0 || cur > 255) { return -1; }
+    return res | (cur << 24);
+}
+
+// Returns true for loopback, RFC-1918 private, CGNAT, link-local, unspecified, or reserved IPv4.
+export function isPrivateIp(ip: str): bool {
+    const v = parseIpv4(ip);
+    if (v < 0) { return false; }
+    const a = v & 255;
+    const b = (v >> 8) & 255;
+    const c = (v >> 16) & 255;
+    if (a == 0 || a == 10 || a == 127 || a >= 224) { return true; }
+    if (a == 100 && b >= 64 && b <= 127) { return true; }
+    if (a == 169 && b == 254) { return true; }
+    if (a == 172 && b >= 16 && b <= 31) { return true; }
+    if (a == 192 && b == 168) { return true; }
+    if (a == 192 && b == 0 && c == 0) { return true; }
+    if (a == 198 && (b == 18 || b == 19)) { return true; }
+    return false;
+}
+
+// Returns true iff `ip` is a valid globally routable public IPv4 address.
+export function isPublicIp(ip: str): bool {
+    if (parseIpv4(ip) < 0) { return false; }
+    return !isPrivateIp(ip);
+}
+
+function isTrustProxy(ctx: ptr): bool {
+    let sp: ptr = 0 as ptr;
+    let sl = 0;
+    unsafe {
+        sp = memRead(ctx + 41 * 8) as ptr;
+        sl = memRead(ctx + 44 * 8);
+    }
+    if ((sp as i64) == 0 || sl <= 0) { return false; }
+    const v = kvBufGet(sp, sl, "trust proxy");
+    if (v == null) { return false; }
+    return v == "true" || v == "1";
+}
+
+function parseForwardedFor(hdr: str): str? {
+    const low = hdr.toLower();
+    const idx = low.indexOf("for=");
+    if (idx == null) { return null; }
+    let start = idx + 4;
+    let end = hdr.len();
+    const rest = hdr.slice(start, end);
+    const semi = rest.indexOf(";");
+    if (semi != null) { end = start + semi; }
+    const comma = hdr.slice(start, end).indexOf(",");
+    if (comma != null) { end = start + comma; }
+    let v = hdr.slice(start, end).trim();
+    if (v.len() >= 2 && v[0] == 34 && v[v.len() - 1] == 34) {
+        v = v.slice(1, v.len() - 1);
+    }
+    if (v.len() > 0 && v[0] != 91) {
+        const col = v.indexOf(":");
+        if (col != null) { v = v.slice(0, col); }
+    }
+    if (v.len() == 0) { return null; }
+    return v;
+}
+
 export struct Request {
     method: str,
     path: str,
@@ -381,28 +489,94 @@ export struct Request {
         return getLazyUrl(self._ctx);
     }
 
+    // Always returns the real kernel socket peer IPv4 (cannot be spoofed via HTTP headers).
+    function remoteIp(self): str {
+        let ip32 = -1;
+        unsafe { ip32 = memRead(self._ctx + 43 * 8); }
+        return formatIpv4(ip32);
+    }
+
+    // Express-compatible client IP: honors CF-Connecting-IP / True-Client-IP / X-Real-IP /
+    // X-Forwarded-For / Forwarded ONLY when `app.enable("trust proxy")` is set; otherwise
+    // returns the real kernel socket peer IP directly (prevents public IP spoofing).
     function ip(self): str {
-        const xff = self.headers.get("x-forwarded-for");
-        if (xff != null && xff.len() > 0) {
-            const comma = xff.indexOf(",");
-            if (comma != null) { return xff.slice(0, comma).trim(); }
-            return xff.trim();
+        if (isTrustProxy(self._ctx)) {
+            const cf = self.headers.get("cf-connecting-ip");
+            if (cf != null && cf.len() > 0) { return cf.trim(); }
+            const tci = self.headers.get("true-client-ip");
+            if (tci != null && tci.len() > 0) { return tci.trim(); }
+            const xri = self.headers.get("x-real-ip");
+            if (xri != null && xri.len() > 0) { return xri.trim(); }
+            const xff = self.headers.get("x-forwarded-for");
+            if (xff != null && xff.len() > 0) {
+                const comma = xff.indexOf(",");
+                if (comma != null) { return xff.slice(0, comma).trim(); }
+                return xff.trim();
+            }
+            const fwd = self.headers.get("forwarded");
+            if (fwd != null && fwd.len() > 0) {
+                const parsed = parseForwardedFor(fwd);
+                if (parsed != null) { return parsed; }
+            }
         }
-        return "127.0.0.1";
+        return self.remoteIp();
+    }
+
+    // Express-compatible forwarded proxy IP chain (non-empty only when `trust proxy` is enabled).
+    function ips(self): Vec<str> {
+        let out = Vec<str>.new();
+        if (!isTrustProxy(self._ctx)) { return out; }
+        const xff = self.headers.get("x-forwarded-for");
+        if (xff == null || xff.len() == 0) { return out; }
+        const parts = xff.split(",");
+        for (const p of parts) {
+            const t = p.trim();
+            if (t.len() > 0) { out.push(t); }
+        }
+        return out;
     }
 
     function hostname(self): str {
-        const host = self.headers.get("host");
-        if (host == null || host.len() == 0) { return "localhost"; }
-        const col = host.indexOf(":");
-        if (col != null) { return host.slice(0, col); }
-        return host;
+        let rawHost = "";
+        if (isTrustProxy(self._ctx)) {
+            const xfh = self.headers.get("x-forwarded-host");
+            if (xfh != null && xfh.len() > 0) {
+                const comma = xfh.indexOf(",");
+                if (comma != null) { rawHost = xfh.slice(0, comma).trim(); }
+                else { rawHost = xfh.trim(); }
+            }
+        }
+        if (rawHost.len() == 0) {
+            rawHost = self.headers.get("host") ?? "";
+        }
+        if (rawHost.len() == 0) { return "localhost"; }
+        if (rawHost[0] == 91) {
+            const rb = rawHost.indexOf("]");
+            if (rb != null) { return rawHost.slice(0, rb + 1); }
+            return rawHost;
+        }
+        const col = rawHost.indexOf(":");
+        if (col != null) { return rawHost.slice(0, col); }
+        return rawHost;
     }
 
     function protocol(self): str {
-        const xfp = self.headers.get("x-forwarded-proto");
-        if (xfp != null && xfp.toLower().startsWith("https")) { return "https"; }
+        if (isTrustProxy(self._ctx)) {
+            const xfp = self.headers.get("x-forwarded-proto");
+            if (xfp != null && xfp.len() > 0) {
+                const comma = xfp.indexOf(",");
+                let first = xfp;
+                if (comma != null) { first = xfp.slice(0, comma); }
+                if (first.trim().toLower() == "https") { return "https"; }
+            }
+            const fwd = self.headers.get("forwarded");
+            if (fwd != null && fwd.toLower().contains("proto=https")) { return "https"; }
+        }
         return "http";
+    }
+
+    function secure(self): bool {
+        return self.protocol() == "https";
     }
 
     function httpVersion(self): str {
@@ -1502,6 +1676,69 @@ export function rateLimit(maxReqs: i64, windowMs: i64): (Request, Response, Next
     };
 }
 
+// Per-client-IP fixed-window rate limiter for public-facing servers (128-slot open-addressed slab, 0 heap allocs!).
+export function rateLimitByIp(maxReqs: i64, windowMs: i64): (Request, Response, NextFunction) => void {
+    const slab = sync.atomicNew(0); // 4,096B page -> 128 buckets x 32B [ipHash, winStart, count, pad]
+    return (req: Request, res: Response, next: NextFunction) => {
+        const p = slab as ptr;
+        const now = os.nowMs();
+        let h = fnv1a64(req.ip());
+        if (h == 0) { h = 1; }
+        let slot = h & 127;
+        let chosen = -1;
+        let fallback = slot;
+        let oldest = 0;
+        for (const probe of 0..16) {
+            const s = (slot + probe) & 127;
+            const off = s * 32;
+            let sh = 0;
+            let sw = 0;
+            unsafe {
+                sh = memRead(p + off);
+                sw = memRead(p + off + 8);
+            }
+            if (sh == h) { chosen = s; break; }
+            if (sh == 0 || (sw > 0 && now - sw >= windowMs)) { chosen = s; break; }
+            if (oldest == 0 || sw < oldest) { oldest = sw; fallback = s; }
+        }
+        if (chosen < 0) { chosen = fallback; }
+        const off = chosen * 32;
+        let sh = 0;
+        let winStart = 0;
+        let cnt = 0;
+        unsafe {
+            sh = memRead(p + off);
+            winStart = memRead(p + off + 8);
+            cnt = memRead(p + off + 16);
+        }
+        if (sh != h || winStart == 0 || now - winStart >= windowMs) {
+            winStart = now;
+            cnt = 1;
+            unsafe {
+                memWrite(p + off,      h);
+                memWrite(p + off + 8,  winStart);
+                memWrite(p + off + 16, 1);
+            }
+        } else {
+            cnt += 1;
+            unsafe { memWrite(p + off + 16, cnt); }
+        }
+        let rem = maxReqs - cnt;
+        if (rem < 0) { rem = 0; }
+        res.header("X-RateLimit-Limit", `${maxReqs}`)
+           .header("X-RateLimit-Remaining", `${rem}`);
+        if (cnt > maxReqs) {
+            let retrySec = (windowMs - (now - winStart) + 999) / 1000;
+            if (retrySec < 1) { retrySec = 1; }
+            res.status(429)
+               .header("Retry-After", `${retrySec}`)
+               .json(Json.message("Too Many Requests"));
+            return;
+        }
+        next.call();
+    };
+}
+
 // Express-style static file server with MIME detection and strict path traversal protection.
 export function staticDir(urlPrefix: str, fsRoot: str): (Request, Response, NextFunction) => void {
     let pfx = urlPrefix;
@@ -1793,9 +2030,16 @@ export struct Lumora {
     _workers: i64,
     _http3: bool,
 
-    function host(mut self, addr: str) { self._host = addr; }
+    function host(mut self, addr: str) { self._host = normalizeBindHost(addr); }
+    function getHost(self): str { return self._host; }
     function workers(mut self, count: i64) { if (count >= 1) { self._workers = count; } }
     function http3(mut self, enabled: bool) { self._http3 = enabled; }
+
+    // Bind to an explicit host/public IP (e.g. "0.0.0.0", "203.0.113.10", "127.0.0.1") and port.
+    function listenOn(mut self, addr: str, port: i64, onReady: () => void) {
+        self._host = normalizeBindHost(addr);
+        self.listen(port, onReady);
+    }
 
     // Express app.set / app.getSetting / app.enable / app.disable / app.enabled
     function set(mut self, key: str, val: str) {
@@ -1865,6 +2109,7 @@ export struct Lumora {
     }
 
     function collection(self, name: str): Collection {
+        sync.atomicStore(self._storeCell, 1);
         return Collection {
             _storeCell: self._storeCell,
             _colHash: fnv1a64(name),
@@ -1872,6 +2117,7 @@ export struct Lumora {
     }
 
     function seed(mut self, colName: str, docJson: str) {
+        sync.atomicStore(self._storeCell, 1);
         const prev = self._initHead;
         const cell = self._storeCell;
         const h = fnv1a64(colName);
@@ -2184,36 +2430,39 @@ export struct Lumora {
 
     // Start native kqueue/epoll server: HTTP/1.1 + HTTP/2 (h2c) on TCP and HTTP/3 (QUIC/QPACK framing) on UDP.
     function listen(self, port: i64, onReady: () => void) {
-        // Indexed in-memory Collection storage slab (lives for server lifetime)
-        let storeMeta: i64[16] = [0; 16];
-        let storeRecs: i64[4096] = [0; 4096];
-        let storeData: u8[65500] = [0; 65500];
-        let storeIdx: i64[4096] = [0; 4096];
-        let storeCache: u8[65500] = [0; 65500];
-        unsafe {
-            storeMeta[0] = 0;
-            storeMeta[1] = 0;
-            storeMeta[2] = 65500;
-            storeMeta[3] = 1024;
-            storeMeta[4] = addrOf(storeRecs) as i64;
-            storeMeta[5] = addrOf(storeData) as i64;
-            storeMeta[6] = addrOf(storeIdx) as i64;
-            storeMeta[7] = 1023;
-            storeMeta[8] = addrOf(storeCache) as i64;
-            storeMeta[9] = 0;
-            storeMeta[10] = 0;
-            storeMeta[11] = 0;
-            storeMeta[12] = 0;
-            storeMeta[13] = 0;
-            storeMeta[14] = 0;
-            sync.atomicStore(self._storeCell, addrOf(storeMeta) as i64);
+        // Indexed in-memory Collection storage slab (only faulted into RAM if app uses collections/seed!)
+        if (sync.atomicLoad(self._storeCell) != 0) {
+            let storeMeta: i64[16] = [0; 16];
+            let storeRecs: i64[4096] = [0; 4096];
+            let storeData: u8[65500] = [0; 65500];
+            let storeIdx: i64[4096] = [0; 4096];
+            let storeCache: u8[65500] = [0; 65500];
+            unsafe {
+                storeMeta[0] = 0;
+                storeMeta[1] = 0;
+                storeMeta[2] = 65500;
+                storeMeta[3] = 1024;
+                storeMeta[4] = addrOf(storeRecs) as i64;
+                storeMeta[5] = addrOf(storeData) as i64;
+                storeMeta[6] = addrOf(storeIdx) as i64;
+                storeMeta[7] = 1023;
+                storeMeta[8] = addrOf(storeCache) as i64;
+                storeMeta[9] = 0;
+                storeMeta[10] = 0;
+                storeMeta[11] = 0;
+                storeMeta[12] = 0;
+                storeMeta[13] = 0;
+                storeMeta[14] = 0;
+                sync.atomicStore(self._storeCell, addrOf(storeMeta) as i64);
+            }
+            self._initHead();
         }
-        self._initHead();
 
         // Preallocated zero-heap per-request context & I/O buffers
         // ctxArr[32]=wMode (0=slow,1=H1,2=H2,3=H3), [33]=wbufPtr, [34]=wpos, [35]=wroteDirect, [36]=h2/h3 sid
         // ctxArr[37]=localsPtr, [38]=localsLen, [39]=protoVer (1/2/3), [41]=settingsPtr, [42]=formParsed
-        let ctxArr: i64[44] = [0; 44];
+        // ctxArr[43]=peerIpv4 (packed u32 or -1), [44]=settingsLen
+        let ctxArr: i64[48] = [0; 48];
         let resBodyBuf: u8[65500] = [0; 65500];
         let resHdrBuf: u8[4096] = [0; 4096];
         let ctBuf: u8[128] = [0; 128];
@@ -2232,6 +2481,8 @@ export struct Lumora {
             ctxArr[16] = addrOf(paramBuf) as i64;
             ctxArr[37] = addrOf(localsBuf) as i64;
             ctxArr[41] = self._settingsPtr;
+            ctxArr[43] = -1;
+            ctxArr[44] = self._settingsLen;
         }
 
         let rbuf: u8[65500] = [0; 65500];
@@ -2249,39 +2500,40 @@ export struct Lumora {
             h2UrlPtr = addrOf(h2UrlBuf);
         }
 
-        // Batch UDP buffers for HTTP/3 (32 x 4096B = 128 KiB, uses native recvmsg_x/sendmsg_x!)
+        // Batch UDP buffers for HTTP/3 (32 x 4096B = 128 KiB) — only allocate when HTTP/3 is enabled!
         const udpStride = 4096;
         let udpRBufs = Vec<u8>.new();
         let udpWBufs = Vec<u8>.new();
-        for (const i of 0..(32 * udpStride)) {
-            udpRBufs.push(0);
-            udpWBufs.push(0);
-        }
         let udpPeers: u8[512] = [0; 512];
         let udpRLens: i64[32] = [0; 32];
         let udpWLens: i64[32] = [0; 32];
         let udpRBufsPtr: ptr = 0 as ptr;
         let udpWBufsPtr: ptr = 0 as ptr;
+        let udpPeersPtr: ptr = 0 as ptr;
+        if (self._http3) {
+            for (const i of 0..(32 * udpStride)) {
+                udpRBufs.push(0);
+                udpWBufs.push(0);
+            }
+            unsafe {
+                udpRBufsPtr = addrOf(udpRBufs[0]);
+                udpWBufsPtr = addrOf(udpWBufs[0]);
+            }
+        }
         unsafe {
-            udpRBufsPtr = addrOf(udpRBufs[0]);
-            udpWBufsPtr = addrOf(udpWBufs[0]);
+            udpPeersPtr = addrOf(udpPeers);
         }
 
-        // Fast zero-loop startup: compact 128-slot x 512B carryover slab for rare partial reads
+        // Compact single-page per-fd metadata: [used, proto, peerIp, carrySlot+1] per fd (4 x i64 = 32B/fd)
         const maxFds = 2048;
         let carrySlab: u8[65500] = [0; 65500];
-        let carrySlot: i64[2048] = [-1; 2048];
+        let fdMeta: i64[8192] = [0; 8192];
         let slotUsed: i64[128] = [0; 128];
-        let used: i64[2048] = [0; 2048];
-        let proto: i64[2048] = [0; 2048];
-        let h2PendSid: i64[2048] = [0; 2048];
-        let h2PendMethod: i64[2048] = [0; 2048];
+        let h2PendSid: i64[128] = [0; 128];
+        let h2PendMethod: i64[128] = [0; 128];
         let h2PendPath = Vec<str>.new();
         let h2PendBody = Vec<str>.new();
-        for (const i of 0..128) {
-            h2PendPath.push("");
-            h2PendBody.push("");
-        }
+        let reqStrMark: i64[4] = [0; 4];
 
         const tcpSrv = net.tcpListenReuse(self._host, port);
         if (tcpSrv < 0) {
@@ -2444,6 +2696,7 @@ export struct Lumora {
                                                 memWrite(ctxPtr + 35 * 8, 0);
                                                 memWrite(ctxPtr + 36 * 8, sid);
                                                 memWrite(ctxPtr + 39 * 8, 3);
+                                                memWrite(ctxPtr + 43 * 8, memRead32(udpPeersPtr + bi * 16 + 4));
                                             }
                                             const req = Request {
                                                 method: methodCodeToStr(mc),
@@ -2458,6 +2711,7 @@ export struct Lumora {
                                                 form: FormBody { _ctx: ctxPtr, _raw: "" },
                                                 _ctx: ctxPtr,
                                             };
+                                            os.strMark(reqStrMark);
                                             self._handleRequest(req, ctxPtr);
                                             let wroteDirect = 0;
                                             unsafe { wroteDirect = memRead(ctxPtr + 35 * 8); }
@@ -2466,6 +2720,7 @@ export struct Lumora {
                                             } else {
                                                 wp = h3EncodeStreamResponse(udpWBufs, wp, sid, ctxPtr);
                                             }
+                                            os.strRewind(reqStrMark);
                                         }
                                     }
                                     hp += h3Len;
@@ -2490,34 +2745,41 @@ export struct Lumora {
                             net.close(cli);
                             continue;
                         }
-                        used[cli] = 0;
-                        proto[cli] = 0;
-                        h2PendSid[cli] = 0;
-                        if (carrySlot[cli] >= 0) {
-                            slotUsed[carrySlot[cli]] = 0;
-                            carrySlot[cli] = -1;
+                        const fm = cli * 4;
+                        fdMeta[fm] = 0;
+                        fdMeta[fm + 1] = 0;
+                        fdMeta[fm + 2] = net.peerIpv4(cli);
+                        if (cli < 128) { h2PendSid[cli] = 0; }
+                        const csl = fdMeta[fm + 3] - 1;
+                        if (csl >= 0) {
+                            slotUsed[csl] = 0;
+                            fdMeta[fm + 3] = 0;
                         }
                     }
                     continue;
                 }
 
                 // === TCP Client Readable ===
+                const fmFd = fd * 4;
                 const n = net.recvBytes(fd, rbuf);
                 if (n == -11 || n == -35 || n == -4) { continue; }
                 if (n <= 0) {
-                    used[fd] = 0; proto[fd] = 0; h2PendSid[fd] = 0;
-                    if (carrySlot[fd] >= 0) { slotUsed[carrySlot[fd]] = 0; carrySlot[fd] = -1; }
+                    fdMeta[fmFd] = 0; fdMeta[fmFd + 1] = 0;
+                    if (fd < 128) { h2PendSid[fd] = 0; }
+                    const csl = fdMeta[fmFd + 3] - 1;
+                    if (csl >= 0) { slotUsed[csl] = 0; fdMeta[fmFd + 3] = 0; }
                     net.epollDel(ep, fd); net.close(fd);
                     continue;
                 }
 
                 let total = n;
-                const prev = used[fd];
+                const prev = fdMeta[fmFd];
                 if (prev > 0) {
-                    const sl = carrySlot[fd];
+                    const sl = fdMeta[fmFd + 3] - 1;
                     if (sl < 0 || prev + n > 65500) {
-                        used[fd] = 0; proto[fd] = 0; h2PendSid[fd] = 0;
-                        if (sl >= 0) { slotUsed[sl] = 0; carrySlot[fd] = -1; }
+                        fdMeta[fmFd] = 0; fdMeta[fmFd + 1] = 0;
+                        if (fd < 128) { h2PendSid[fd] = 0; }
+                        if (sl >= 0) { slotUsed[sl] = 0; fdMeta[fmFd + 3] = 0; }
                         net.epollDel(ep, fd); net.close(fd);
                         continue;
                     }
@@ -2526,18 +2788,19 @@ export struct Lumora {
                     const base = sl * 512;
                     for (const k of 0..prev) { rbuf[k] = carrySlab[base + k]; }
                     total = prev + n;
-                    used[fd] = 0;
+                    fdMeta[fmFd] = 0;
                     slotUsed[sl] = 0;
-                    carrySlot[fd] = -1;
+                    fdMeta[fmFd + 3] = 0;
                 }
 
-                let pr = proto[fd];
+                let pr = fdMeta[fmFd + 1];
+                const fdPeerIp = fdMeta[fmFd + 2];
                 let off = 0;
                 let wpos = 0;
                 if (pr == 0) {
                     if (total >= 24 && h2IsPreface(rbuf, total)) {
                         pr = 2;
-                        proto[fd] = 2;
+                        fdMeta[fmFd + 1] = 2;
                         off = 24;
                         wpos = h2WriteServerSettings(wbuf, 0);
                     } else if (total >= 4 && net.readU32BE(rbuf, 0) == 0x50524920 && total < 24) {
@@ -2546,14 +2809,14 @@ export struct Lumora {
                             if (slotUsed[s] == 0) { sl = s; slotUsed[s] = 1; break; }
                         }
                         if (sl < 0) { net.epollDel(ep, fd); net.close(fd); continue; }
-                        carrySlot[fd] = sl;
+                        fdMeta[fmFd + 3] = sl + 1;
                         const base = sl * 512;
                         for (const k of 0..total) { carrySlab[base + k] = rbuf[k]; }
-                        used[fd] = total;
+                        fdMeta[fmFd] = total;
                         continue;
                     } else {
                         pr = 1;
-                        proto[fd] = 1;
+                        fdMeta[fmFd + 1] = 1;
                     }
                 }
 
@@ -2623,6 +2886,7 @@ export struct Lumora {
                                         memWrite(ctxPtr + 35 * 8, 0);
                                         memWrite(ctxPtr + 36 * 8, sid);
                                         memWrite(ctxPtr + 39 * 8, 2);
+                                        memWrite(ctxPtr + 43 * 8, fdPeerIp);
                                     }
                                     const req = Request {
                                         method: "GET",
@@ -2637,6 +2901,7 @@ export struct Lumora {
                                         form: FormBody { _ctx: ctxPtr, _raw: "" },
                                         _ctx: ctxPtr,
                                     };
+                                    os.strMark(reqStrMark);
                                     self._handleRequest(req, ctxPtr);
                                     let wroteDirect = 0;
                                     unsafe { wroteDirect = memRead(ctxPtr + 35 * 8); }
@@ -2645,6 +2910,7 @@ export struct Lumora {
                                     } else {
                                         wpos = h2EncodeResponse(wbuf, wpos, sid, ctxPtr);
                                     }
+                                    os.strRewind(reqStrMark);
                                     if (wpos > 58000) {
                                         if (!sendAll(fd, wbuf, wpos)) { alive = false; break; }
                                         wpos = 0;
@@ -2682,6 +2948,7 @@ export struct Lumora {
                                         memWrite(ctxPtr + 35 * 8, 0);
                                         memWrite(ctxPtr + 36 * 8, sid);
                                         memWrite(ctxPtr + 39 * 8, 2);
+                                        memWrite(ctxPtr + 43 * 8, fdPeerIp);
                                     }
                                     const req = Request {
                                         method: methodCodeToStr(mc),
@@ -2696,6 +2963,7 @@ export struct Lumora {
                                         form: FormBody { _ctx: ctxPtr, _raw: "" },
                                         _ctx: ctxPtr,
                                     };
+                                    os.strMark(reqStrMark);
                                     self._handleRequest(req, ctxPtr);
                                     let wroteDirect = 0;
                                     unsafe { wroteDirect = memRead(ctxPtr + 35 * 8); }
@@ -2704,11 +2972,18 @@ export struct Lumora {
                                     } else {
                                         wpos = h2EncodeResponse(wbuf, wpos, sid, ctxPtr);
                                     }
+                                    os.strRewind(reqStrMark);
                                     if (wpos > 58000) {
                                         if (!sendAll(fd, wbuf, wpos)) { alive = false; break; }
                                         wpos = 0;
                                     }
                                 } else if (fd < 128) {
+                                    if (h2PendPath.len() == 0) {
+                                        for (const k of 0..128) {
+                                            h2PendPath.push("");
+                                            h2PendBody.push("");
+                                        }
+                                    }
                                     h2PendSid[fd] = sid;
                                     h2PendMethod[fd] = mc;
                                     if (isHuff == 0) { h2PendPath[fd] = bytesToStr(rbuf, uOff, uOff + uLen); }
@@ -2753,6 +3028,7 @@ export struct Lumora {
                                         memWrite(ctxPtr + 31 * 8, 0);
                                         memWrite(ctxPtr + 32 * 8, 0);
                                         memWrite(ctxPtr + 39 * 8, 2);
+                                        memWrite(ctxPtr + 43 * 8, fdPeerIp);
                                     }
                                     const req = Request {
                                         method: methodCodeToStr(mc),
@@ -2767,8 +3043,10 @@ export struct Lumora {
                                         form: FormBody { _ctx: ctxPtr, _raw: bodyStr },
                                         _ctx: ctxPtr,
                                     };
+                                    os.strMark(reqStrMark);
                                     self._handleRequest(req, ctxPtr);
                                     wpos = h2EncodeResponse(wbuf, wpos, sid, ctxPtr);
+                                    os.strRewind(reqStrMark);
                                     if (wpos > 48000) {
                                         if (!sendAll(fd, wbuf, wpos)) { alive = false; break; }
                                         wpos = 0;
@@ -2781,8 +3059,10 @@ export struct Lumora {
                         if (!sendAll(fd, wbuf, wpos)) { alive = false; }
                     }
                     if (!alive) {
-                        used[fd] = 0; proto[fd] = 0; h2PendSid[fd] = 0;
-                        if (carrySlot[fd] >= 0) { slotUsed[carrySlot[fd]] = 0; carrySlot[fd] = -1; }
+                        fdMeta[fmFd] = 0; fdMeta[fmFd + 1] = 0;
+                        if (fd < 128) { h2PendSid[fd] = 0; }
+                        const csl = fdMeta[fmFd + 3] - 1;
+                        if (csl >= 0) { slotUsed[csl] = 0; fdMeta[fmFd + 3] = 0; }
                         net.epollDel(ep, fd); net.close(fd);
                     } else if (off < total) {
                         const rem = total - off;
@@ -2792,15 +3072,15 @@ export struct Lumora {
                                 if (slotUsed[s] == 0) { sl = s; slotUsed[s] = 1; break; }
                             }
                             if (sl >= 0) {
-                                carrySlot[fd] = sl;
+                                fdMeta[fmFd + 3] = sl + 1;
                                 const base = sl * 512;
                                 for (const k of 0..rem) { carrySlab[base + k] = rbuf[off + k]; }
-                                used[fd] = rem;
+                                fdMeta[fmFd] = rem;
                             } else {
-                                used[fd] = 0; proto[fd] = 0; net.epollDel(ep, fd); net.close(fd);
+                                fdMeta[fmFd] = 0; fdMeta[fmFd + 1] = 0; net.epollDel(ep, fd); net.close(fd);
                             }
                         } else {
-                            used[fd] = 0; proto[fd] = 0; net.epollDel(ep, fd); net.close(fd);
+                            fdMeta[fmFd] = 0; fdMeta[fmFd + 1] = 0; net.epollDel(ep, fd); net.close(fd);
                         }
                     }
                     continue;
@@ -2894,6 +3174,7 @@ export struct Lumora {
                         memWrite(ctxPtr + 34 * 8, wpos);
                         memWrite(ctxPtr + 35 * 8, 0);
                         memWrite(ctxPtr + 39 * 8, 1);
+                        memWrite(ctxPtr + 43 * 8, fdPeerIp);
                     }
 
                     const req = Request {
@@ -2909,6 +3190,7 @@ export struct Lumora {
                         form: FormBody { _ctx: ctxPtr, _raw: "" },
                         _ctx: ctxPtr,
                     };
+                    os.strMark(reqStrMark);
                     self._handleRequest(req, ctxPtr);
 
                     let wroteDirect = 0;
@@ -2918,6 +3200,7 @@ export struct Lumora {
                     } else {
                         wpos = writeHttp1ResponseAt(wbuf, wpos, ctxPtr, isClose);
                     }
+                    os.strRewind(reqStrMark);
                     off = reqEnd;
                     if (isClose) {
                         closeAfter = true;
@@ -2935,8 +3218,9 @@ export struct Lumora {
                 }
 
                 if (closeAfter) {
-                    used[fd] = 0; proto[fd] = 0;
-                    if (carrySlot[fd] >= 0) { slotUsed[carrySlot[fd]] = 0; carrySlot[fd] = -1; }
+                    fdMeta[fmFd] = 0; fdMeta[fmFd + 1] = 0;
+                    const csl = fdMeta[fmFd + 3] - 1;
+                    if (csl >= 0) { slotUsed[csl] = 0; fdMeta[fmFd + 3] = 0; }
                     net.epollDel(ep, fd); net.close(fd);
                 } else if (off < total) {
                     const rem = total - off;
@@ -2946,15 +3230,15 @@ export struct Lumora {
                             if (slotUsed[s] == 0) { sl = s; slotUsed[s] = 1; break; }
                         }
                         if (sl >= 0) {
-                            carrySlot[fd] = sl;
+                            fdMeta[fmFd + 3] = sl + 1;
                             const base = sl * 512;
                             for (const k of 0..rem) { carrySlab[base + k] = rbuf[off + k]; }
-                            used[fd] = rem;
+                            fdMeta[fmFd] = rem;
                         } else {
-                            used[fd] = 0; proto[fd] = 0; net.epollDel(ep, fd); net.close(fd);
+                            fdMeta[fmFd] = 0; fdMeta[fmFd + 1] = 0; net.epollDel(ep, fd); net.close(fd);
                         }
                     } else {
-                        used[fd] = 0; proto[fd] = 0; net.epollDel(ep, fd); net.close(fd);
+                        fdMeta[fmFd] = 0; fdMeta[fmFd + 1] = 0; net.epollDel(ep, fd); net.close(fd);
                     }
                 }
             }
@@ -2979,7 +3263,7 @@ export function lumora(): Lumora {
         _storeCell: sync.atomicNew(0),
         _settingsPtr: sync.atomicNew(0),
         _settingsLen: 0,
-        _host: "127.0.0.1",
+        _host: "0.0.0.0",
         _workers: 1,
         _http3: true,
     };
