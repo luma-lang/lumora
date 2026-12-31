@@ -7,7 +7,9 @@ with no external library dependencies.
 ## Getting started
 
 Use Git and the [full Luma compiler](https://luma-lang.org/learn/get-started/)
-0.10.12 or later. Create an application and install Lumora.
+from [c7a12c6](https://github.com/luma-lang/luma/commit/c7a12c6bdbb01aa8ee2df3ab2d4da0c5923eb089)
+or later. Earlier 0.10.12 development builds could crash on the first HTTP
+request on Linux x86-64. Create an application and install Lumora.
 
 ```sh
 luma new hello
@@ -36,9 +38,9 @@ function main() {
 }
 ```
 
-On ARM64, start the server with `luma run`. On Linux x86-64, the native
-server built with Luma 0.10.12 crashes on the first request. You can run
-the ARM64 build with QEMU on that platform.
+Start the server with `luma run` on Linux x86-64 or ARM64. To try the
+ARM64 build on an x86-64 machine with QEMU installed, run the following
+commands instead.
 
 ```sh
 luma build --target linux-arm64 -o server
@@ -64,10 +66,11 @@ in a sibling application. Run the tests from the Lumora repository root.
 
 ```sh
 luma test tests/helpers.lm
+python3 tests/http_smoke.py
 python3 tests/http_smoke.py --arm64
 ```
 
-The HTTP test uses `qemu-aarch64`. Omit `--arm64` to test a native build.
+The first HTTP test runs natively. The second uses `qemu-aarch64`.
 When [reporting a bug](https://github.com/luma-lang/lumora/issues), include
 your platform, `luma -V`, a request and the expected response.
 

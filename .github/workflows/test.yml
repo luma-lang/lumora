@@ -6,11 +6,6 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
-    inputs:
-      native_http:
-        description: Also test HTTP on Linux x86-64 (known crash with Luma 0.10.12)
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -31,7 +26,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: luma-lang/luma
-          ref: 92b1d8aeaca567756205ce077ecbaf3fb53ca506 # 0.10.12
+          ref: c7a12c6bdbb01aa8ee2df3ab2d4da0c5923eb089 # large fixed array fix
           path: luma
           persist-credentials: false
       - name: Build Luma
@@ -50,7 +45,6 @@ jobs:
           sudo apt-get install -y --no-install-recommends qemu-user
           python3 tests/http_smoke.py --arm64
       - name: Exercise HTTP routes on Linux x86-64
-        if: inputs.native_http
         working-directory: lumora
         run: python3 tests/http_smoke.py
 
