@@ -1,6 +1,7 @@
 // lumora/src/router.lm — Zero-allocation Express-style route compiler & matcher,
 // fast 64-bit word copy, URL/query/header parsers, and HTTP/1.1 framing helpers.
 import * as net from "net";
+import * as os from "os";
 
 // Ultra-fast division-free, overflow-free 31-bit FNV-style hash (zero sdiv, zero strlen-per-byte!).
 export function fnv1a64(s: str): i64 {
@@ -163,13 +164,10 @@ export function parseIntPtr(p: ptr, n: i64): i64? {
 
 export function ptrToStr(p: ptr, n: i64): str {
     if (n <= 0) { return ""; }
-    let sb = StringBuilder.new();
-    for (const i of 0..n) {
-        let b = 0;
-        unsafe { b = memRead8(p + i); }
-        sb.appendByte(b as u8);
-    }
-    return sb.toString();
+    const dst = os.strAlloc(n + 1);
+    memCopyRaw(dst, p, n);
+    unsafe { memWrite8(dst + n, 0); }
+    return os.ptrToStr(dst);
 }
 
 export function stripTrailingSlash(path: str): str {
@@ -595,30 +593,116 @@ export function lookupHeaderRaw(ctx: ptr, name: str): str? {
     return null;
 }
 
-// Fast 8-byte word check for "content-length:" (case-insensitive).
-export function parseContentLengthBytes(buf: readonly u8[], start: i64, hdrEnd: i64): i64 {
+// Ultra-fast 8-byte SWAR pointer scan for "\ncontent-length:" (case-insensitive, 0 bounds checks).
+export function parseContentLengthPtr(bufPtr: ptr, start: i64, hdrEnd: i64): i64 {
     let i = start;
     const stop = hdrEnd - 17;
-    while (i < stop) {
-        if (buf[i] == 10 &&
-            (net.readU64BE(buf, i + 1) | 0x2020202020202020) == 0x636F6E74656E742D &&
-            (net.readU32BE(buf, i + 9) | 0x20202020) == 0x6C656E67 &&
-            (buf[i + 13] | 32) == 116 && (buf[i + 14] | 32) == 104 &&
-            buf[i + 15] == 58) {
-            let p = i + 16;
-            while (p < hdrEnd && (buf[p] == 32 || buf[p] == 9)) { p += 1; }
-            let val = 0;
-            while (p < hdrEnd) {
-                const d = (buf[p] as i64) - 48;
-                if (d < 0 || d > 9) { break; }
-                val = val * 10 + d;
-                p += 1;
+    const stop8 = stop - 7;
+    while (i < stop8) {
+        let w = 0;
+        unsafe { w = memRead(bufPtr + i); }
+        const x = w ^ 0x0A0A0A0A0A0A0A0A;
+        if ((((x - 0x0101010101010101) & (~x)) & (0x0101010101010101 << 7)) == 0) {
+            i += 8;
+            continue;
+        }
+        let j = 0;
+        while (j < 8 && i + j < stop) {
+            const p = i + j;
+            let b0 = 0;
+            let col = 0;
+            unsafe {
+                b0 = memRead8(bufPtr + p);
+                col = memRead8(bufPtr + p + 15);
             }
-            return val;
+            if (b0 == 10 && col == 58) {
+                let w1 = 0;
+                let w2 = 0;
+                let b13 = 0;
+                let b14 = 0;
+                unsafe {
+                    w1 = memRead(bufPtr + p + 1);
+                    w2 = memRead32(bufPtr + p + 9);
+                    b13 = memRead8(bufPtr + p + 13);
+                    b14 = memRead8(bufPtr + p + 14);
+                }
+                // Little-endian "content-" = 0x2D746E65746E6F63, "leng" = 0x676E656C
+                if ((w1 | 0x2020202020202020) == 0x2D746E65746E6F63 &&
+                    (w2 | 0x20202020) == 0x676E656C &&
+                    (b13 | 32) == 116 && (b14 | 32) == 104) {
+                    let q = p + 16;
+                    while (q < hdrEnd) {
+                        let cb = 0;
+                        unsafe { cb = memRead8(bufPtr + q); }
+                        if (cb != 32 && cb != 9) { break; }
+                        q += 1;
+                    }
+                    let val = 0;
+                    while (q < hdrEnd) {
+                        let cb = 0;
+                        unsafe { cb = memRead8(bufPtr + q); }
+                        const d = cb - 48;
+                        if (d < 0 || d > 9) { break; }
+                        val = val * 10 + d;
+                        q += 1;
+                    }
+                    return val;
+                }
+            }
+            j += 1;
+        }
+        i += 8;
+    }
+    while (i < stop) {
+        let b0 = 0;
+        let col = 0;
+        unsafe {
+            b0 = memRead8(bufPtr + i);
+            col = memRead8(bufPtr + i + 15);
+        }
+        if (b0 == 10 && col == 58) {
+            let w1 = 0;
+            let w2 = 0;
+            let b13 = 0;
+            let b14 = 0;
+            unsafe {
+                w1 = memRead(bufPtr + i + 1);
+                w2 = memRead32(bufPtr + i + 9);
+                b13 = memRead8(bufPtr + i + 13);
+                b14 = memRead8(bufPtr + i + 14);
+            }
+            if ((w1 | 0x2020202020202020) == 0x2D746E65746E6F63 &&
+                (w2 | 0x20202020) == 0x676E656C &&
+                (b13 | 32) == 116 && (b14 | 32) == 104) {
+                let q = i + 16;
+                while (q < hdrEnd) {
+                    let cb = 0;
+                    unsafe { cb = memRead8(bufPtr + q); }
+                    if (cb != 32 && cb != 9) { break; }
+                    q += 1;
+                }
+                let val = 0;
+                while (q < hdrEnd) {
+                    let cb = 0;
+                    unsafe { cb = memRead8(bufPtr + q); }
+                    const d = cb - 48;
+                    if (d < 0 || d > 9) { break; }
+                    val = val * 10 + d;
+                    q += 1;
+                }
+                return val;
+            }
         }
         i += 1;
     }
     return 0;
+}
+
+// Fast 8-byte word check for "content-length:" (case-insensitive).
+export function parseContentLengthBytes(buf: readonly u8[], start: i64, hdrEnd: i64): i64 {
+    let bp: ptr = 0 as ptr;
+    unsafe { bp = addrOf(buf[0]); }
+    return parseContentLengthPtr(bp, start, hdrEnd);
 }
 
 export function statusReason(code: i64): str {
@@ -649,10 +733,14 @@ export function statusReason(code: i64): str {
 }
 
 export function bytesToStr(buf: readonly u8[], start: i64, end: i64): str {
-    if (end <= start) { return ""; }
-    let sb = StringBuilder.new();
-    for (const i of start..end) { sb.appendByte(buf[i]); }
-    return sb.toString();
+    const n = end - start;
+    if (n <= 0) { return ""; }
+    let src: ptr = 0 as ptr;
+    unsafe { src = addrOf(buf[0]) + start; }
+    const dst = os.strAlloc(n + 1);
+    memCopyRaw(dst, src, n);
+    unsafe { memWrite8(dst + n, 0); }
+    return os.ptrToStr(dst);
 }
 
 export function appendStrBytes(dst: u8[], wpos: i64, s: str): i64 {
@@ -757,6 +845,122 @@ export function writeH1Json200HeaderPtr(dstPtr: ptr, wpos: i64, bodyLen: i64): i
     return wp + 4;
 }
 
+// Emit HTTP/1.1 201 Created JSON header directly to raw pointer (wbufPtr + wpos) in 11 stores.
+export function writeH1Json201HeaderPtr(dstPtr: ptr, wpos: i64, bodyLen: i64): i64 {
+    let wp = wpos;
+    unsafe {
+        // "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: " (70B)
+        memWrite(dstPtr + wp,      0x312E312F50545448); // "HTTP/1.1"
+        memWrite(dstPtr + wp + 8,  0x6572432031303220); // " 201 Cre"
+        memWrite(dstPtr + wp + 16, 0x6F430A0D64657461); // "ated\r\nCo"
+        memWrite(dstPtr + wp + 24, 0x79542D746E65746E); // "ntent-Ty"
+        memWrite(dstPtr + wp + 32, 0x6C707061203A6570); // "pe: appl"
+        memWrite(dstPtr + wp + 40, 0x2F6E6F6974616369); // "ication/"
+        memWrite(dstPtr + wp + 48, 0x6F430A0D6E6F736A); // "json\r\nCo"
+        memWrite(dstPtr + wp + 56, 0x654C2D746E65746E); // "ntent-Le"
+        memWrite32(dstPtr + wp + 64, 0x6874676E);       // "ngth"
+        memWrite8(dstPtr + wp + 68, 58);                // ":"
+        memWrite8(dstPtr + wp + 69, 32);                // " "
+    }
+    wp += 70;
+    if (bodyLen < 10) {
+        unsafe { memWrite8(dstPtr + wp, 48 + bodyLen); }
+        wp += 1;
+    } else if (bodyLen < 100) {
+        const q = (bodyLen * 205) >> 11;
+        unsafe {
+            memWrite8(dstPtr + wp, 48 + q);
+            memWrite8(dstPtr + wp + 1, 48 + (bodyLen - q * 10));
+        }
+        wp += 2;
+    } else if (bodyLen < 1000) {
+        const q1 = (bodyLen * 5243) >> 19;
+        const r1 = bodyLen - q1 * 100;
+        const q2 = (r1 * 205) >> 11;
+        unsafe {
+            memWrite8(dstPtr + wp, 48 + q1);
+            memWrite8(dstPtr + wp + 1, 48 + q2);
+            memWrite8(dstPtr + wp + 2, 48 + (r1 - q2 * 10));
+        }
+        wp += 3;
+    } else {
+        let tmp: u8[20] = [0; 20];
+        let n = 0;
+        let x = bodyLen;
+        while (x > 0) {
+            const q = x / 10;
+            tmp[n] = (48 + (x - q * 10)) as u8;
+            x = q;
+            n += 1;
+        }
+        while (n > 0) {
+            n -= 1;
+            unsafe { memWrite8(dstPtr + wp, tmp[n] as i64); }
+            wp += 1;
+        }
+    }
+    unsafe { memWrite32(dstPtr + wp, 0x0A0D0A0D); }
+    return wp + 4;
+}
+
+// Emit HTTP/1.1 200 OK text/plain; charset=utf-8 header directly to raw pointer (wbufPtr + wpos).
+export function writeH1Text200HeaderPtr(dstPtr: ptr, wpos: i64, bodyLen: i64): i64 {
+    let wp = wpos;
+    unsafe {
+        // "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: " (74B)
+        memWrite(dstPtr + wp,      0x312E312F50545448); // "HTTP/1.1"
+        memWrite(dstPtr + wp + 8,  0x0D4B4F2030303220); // " 200 OK\r"
+        memWrite(dstPtr + wp + 16, 0x746E65746E6F430A); // "\nContent"
+        memWrite(dstPtr + wp + 24, 0x74203A657079542D); // "-Type: t"
+        memWrite(dstPtr + wp + 32, 0x69616C702F747865); // "ext/plai"
+        memWrite(dstPtr + wp + 40, 0x7372616863203B6E); // "n; chars"
+        memWrite(dstPtr + wp + 48, 0x382D6674753D7465); // "et=utf-8"
+        memWrite(dstPtr + wp + 56, 0x6E65746E6F430A0D); // "\r\nConten"
+        memWrite(dstPtr + wp + 64, 0x6874676E654C2D74); // "t-Length"
+        memWrite8(dstPtr + wp + 72, 58);                // ":"
+        memWrite8(dstPtr + wp + 73, 32);                // " "
+    }
+    wp += 74;
+    if (bodyLen < 10) {
+        unsafe { memWrite8(dstPtr + wp, 48 + bodyLen); }
+        wp += 1;
+    } else if (bodyLen < 100) {
+        const q = (bodyLen * 205) >> 11;
+        unsafe {
+            memWrite8(dstPtr + wp, 48 + q);
+            memWrite8(dstPtr + wp + 1, 48 + (bodyLen - q * 10));
+        }
+        wp += 2;
+    } else if (bodyLen < 1000) {
+        const q1 = (bodyLen * 5243) >> 19;
+        const r1 = bodyLen - q1 * 100;
+        const q2 = (r1 * 205) >> 11;
+        unsafe {
+            memWrite8(dstPtr + wp, 48 + q1);
+            memWrite8(dstPtr + wp + 1, 48 + q2);
+            memWrite8(dstPtr + wp + 2, 48 + (r1 - q2 * 10));
+        }
+        wp += 3;
+    } else {
+        let tmp: u8[20] = [0; 20];
+        let n = 0;
+        let x = bodyLen;
+        while (x > 0) {
+            const q = x / 10;
+            tmp[n] = (48 + (x - q * 10)) as u8;
+            x = q;
+            n += 1;
+        }
+        while (n > 0) {
+            n -= 1;
+            unsafe { memWrite8(dstPtr + wp, tmp[n] as i64); }
+            wp += 1;
+        }
+    }
+    unsafe { memWrite32(dstPtr + wp, 0x0A0D0A0D); }
+    return wp + 4;
+}
+
 // Emit "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " (65B) in 9 stores!
 export function writeH1Json200Prefix(dst: u8[], wpos: i64): i64 {
     net.writeU64BE(dst, wpos,      0x485454502F312E31); // "HTTP/1.1"
@@ -790,7 +994,7 @@ function hasCloseToken(buf: readonly u8[], start: i64, end: i64): bool {
 }
 
 export function hasConnectionClosePtr(bufPtr: ptr, start: i64, end: i64): bool {
-    let i = start + 13;
+    let i = start;
     const lim = end - 20;
     // 8-byte SWAR scan for '\n' (0x0A): skips 8 bytes at a time when no newline is present!
     const stop8 = lim - 7;
@@ -822,6 +1026,24 @@ export function hasConnectionClosePtr(bufPtr: ptr, start: i64, end: i64): bool {
                     b10 = memRead8(bufPtr + p + 10);
                 }
                 if ((hw | 0x2020202020202020) == 0x697463656E6E6F63 && (b9 | 32) == 111 && (b10 | 32) == 110) {
+                    // Ultra-fast 1-word exit for "Connection: keep-alive" (99.9% of requests!)
+                    if (p + 23 <= end) {
+                        let sp = 0;
+                        let kw = 0;
+                        unsafe {
+                            sp = memRead8(bufPtr + p + 12);
+                            kw = memRead(bufPtr + p + 13);
+                        }
+                        if (sp == 32 && (kw | 0x2020202020202020) == 0x696C612D7065656B) {
+                            let b21 = 0;
+                            let b22 = 0;
+                            unsafe {
+                                b21 = memRead8(bufPtr + p + 21);
+                                b22 = memRead8(bufPtr + p + 22);
+                            }
+                            if ((b21 | 32) == 118 && (b22 | 32) == 101) { return false; }
+                        }
+                    }
                     let pos = p + 12;
                     while (pos < end) {
                         while (pos < end) {

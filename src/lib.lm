@@ -14,7 +14,7 @@ import * as sync from "sync";
 import * as fs from "fs";
 import {
     jsonEscape, jsonValidate, jsonValidatePtr, jsonHasKey, jsonGetStr, jsonGetInt, jsonGetBool, jsonGetRaw,
-    jsonPtrGetInt, jsonPtrMatchStr
+    jsonPtrGetInt, jsonPtrMatchStr, jsonPtrGetStr, jsonPtrGetBool, jsonPtrHasKey
 } from "./json";
 import {
     fnv1a64, fnv1aPtr, memCopyRaw, memEqRaw, strCopyToPtr, parseIntOpt, ptrToStr,
@@ -25,8 +25,9 @@ import {
     lookupCookieInStr, lookupCookieRaw, lookupFormInStr, lookupFormRaw,
     mimeTypeForPath, isSafeRelPath, joinRoutePath,
     kvBufGet, kvBufSet, lookupRespHeader,
-    parseContentLengthBytes, statusReason, bytesToStr,
+    parseContentLengthBytes, parseContentLengthPtr, statusReason, bytesToStr,
     appendStrBytes, appendDecimal, writeH1Json200Prefix, writeH1Json200HeaderPtr,
+    writeH1Json201HeaderPtr, writeH1Text200HeaderPtr,
     hasConnectionClose, hasConnectionClosePtr
 } from "./router";
 import {
@@ -55,67 +56,260 @@ export function envInt(name: str, fallback: i64): i64 {
 }
 
 // ============================================================================
-// JSON Builder & Helpers
+// Single-Pass Arena JSON Builder (ZERO intermediate allocations, ZERO copy in .build()!)
 // ============================================================================
 
+function jbWriteEscapedStr(dst: ptr, pos: i64, s: str): i64 {
+    const n = s.len();
+    let sp: ptr = 0 as ptr;
+    unsafe { sp = memRead(addrOf(s)) as ptr; }
+    let wp = pos;
+    let i = 0;
+    while (i < n) {
+        let b = 0;
+        unsafe { b = memRead8(sp + i); }
+        if (b == 34) {
+            unsafe { memWrite8(dst + wp, 92); memWrite8(dst + wp + 1, 34); }
+            wp += 2;
+        } else if (b == 92) {
+            unsafe { memWrite8(dst + wp, 92); memWrite8(dst + wp + 1, 92); }
+            wp += 2;
+        } else if (b < 32) {
+            if (b == 10) { unsafe { memWrite8(dst + wp, 92); memWrite8(dst + wp + 1, 110); } wp += 2; }
+            else if (b == 13) { unsafe { memWrite8(dst + wp, 92); memWrite8(dst + wp + 1, 114); } wp += 2; }
+            else if (b == 9)  { unsafe { memWrite8(dst + wp, 92); memWrite8(dst + wp + 1, 116); } wp += 2; }
+            else if (b == 8)  { unsafe { memWrite8(dst + wp, 92); memWrite8(dst + wp + 1, 98);  } wp += 2; }
+            else if (b == 12) { unsafe { memWrite8(dst + wp, 92); memWrite8(dst + wp + 1, 102); } wp += 2; }
+            else { unsafe { memWrite8(dst + wp, 32); } wp += 1; }
+        } else {
+            unsafe { memWrite8(dst + wp, b); }
+            wp += 1;
+        }
+        i += 1;
+    }
+    return wp;
+}
+
+function jbWriteInt(dst: ptr, pos: i64, val: i64): i64 {
+    let wp = pos;
+    let x = val;
+    if (x < 0) {
+        unsafe { memWrite8(dst + wp, 45); }
+        wp += 1;
+        x = -x;
+    }
+    if (x < 10) {
+        unsafe { memWrite8(dst + wp, 48 + x); }
+        return wp + 1;
+    }
+    if (x < 100) {
+        const q = (x * 205) >> 11;
+        unsafe {
+            memWrite8(dst + wp, 48 + q);
+            memWrite8(dst + wp + 1, 48 + (x - q * 10));
+        }
+        return wp + 2;
+    }
+    if (x < 1000) {
+        const q1 = (x * 5243) >> 19;
+        const r1 = x - q1 * 100;
+        const q2 = (r1 * 205) >> 11;
+        unsafe {
+            memWrite8(dst + wp, 48 + q1);
+            memWrite8(dst + wp + 1, 48 + q2);
+            memWrite8(dst + wp + 2, 48 + (r1 - q2 * 10));
+        }
+        return wp + 3;
+    }
+    let tmp: u8[24] = [0; 24];
+    let n = 0;
+    while (x > 0) {
+        const q = x / 10;
+        tmp[n] = (48 + (x - q * 10)) as u8;
+        x = q;
+        n += 1;
+    }
+    while (n > 0) {
+        n -= 1;
+        unsafe { memWrite8(dst + wp, tmp[n] as i64); }
+        wp += 1;
+    }
+    return wp;
+}
+
 export struct JsonBuilder {
-    _buf: str,
+    _ptr: ptr,
+    _len: i64,
+    _cap: i64,
     _count: i64,
 
+    function _grow(self, needExtra: i64): ptr {
+        let newCap = self._cap * 2;
+        if (newCap < self._len + needExtra + 64) { newCap = self._len + needExtra + 64; }
+        const np = os.strAlloc(newCap);
+        memCopyRaw(np, self._ptr, self._len);
+        return np;
+    }
+
     function str(self, key: str, val: str): JsonBuilder {
-        let sep = "";
-        if (self._count > 0) { sep = ","; }
-        return JsonBuilder {
-            _buf: `${self._buf}${sep}"${jsonEscape(key)}":"${jsonEscape(val)}"`,
-            _count: self._count + 1,
-        };
+        const need = key.len() * 2 + val.len() * 2 + 12;
+        let p = self._ptr;
+        let cap = self._cap;
+        if (self._len + need > cap) {
+            let newCap = cap * 2;
+            if (newCap < self._len + need + 64) { newCap = self._len + need + 64; }
+            p = os.strAlloc(newCap);
+            memCopyRaw(p, self._ptr, self._len);
+            cap = newCap;
+        }
+        let wp = self._len;
+        if (self._count > 0) {
+            unsafe { memWrite8(p + wp, 44); }
+            wp += 1;
+        }
+        unsafe { memWrite8(p + wp, 34); }
+        wp = jbWriteEscapedStr(p, wp + 1, key);
+        unsafe {
+            memWrite8(p + wp, 34);
+            memWrite8(p + wp + 1, 58);
+            memWrite8(p + wp + 2, 34);
+        }
+        wp = jbWriteEscapedStr(p, wp + 3, val);
+        unsafe { memWrite8(p + wp, 34); }
+        return JsonBuilder { _ptr: p, _len: wp + 1, _cap: cap, _count: self._count + 1 };
     }
 
     function int(self, key: str, val: i64): JsonBuilder {
-        let sep = "";
-        if (self._count > 0) { sep = ","; }
-        return JsonBuilder {
-            _buf: `${self._buf}${sep}"${jsonEscape(key)}":${val}`,
-            _count: self._count + 1,
-        };
+        const need = key.len() * 2 + 32;
+        let p = self._ptr;
+        let cap = self._cap;
+        if (self._len + need > cap) {
+            let newCap = cap * 2;
+            if (newCap < self._len + need + 64) { newCap = self._len + need + 64; }
+            p = os.strAlloc(newCap);
+            memCopyRaw(p, self._ptr, self._len);
+            cap = newCap;
+        }
+        let wp = self._len;
+        if (self._count > 0) {
+            unsafe { memWrite8(p + wp, 44); }
+            wp += 1;
+        }
+        unsafe { memWrite8(p + wp, 34); }
+        wp = jbWriteEscapedStr(p, wp + 1, key);
+        unsafe {
+            memWrite8(p + wp, 34);
+            memWrite8(p + wp + 1, 58);
+        }
+        wp = jbWriteInt(p, wp + 2, val);
+        return JsonBuilder { _ptr: p, _len: wp, _cap: cap, _count: self._count + 1 };
     }
 
     function bool(self, key: str, val: bool): JsonBuilder {
-        let sep = "";
-        if (self._count > 0) { sep = ","; }
-        let bv = "false";
-        if (val) { bv = "true"; }
-        return JsonBuilder {
-            _buf: `${self._buf}${sep}"${jsonEscape(key)}":${bv}`,
-            _count: self._count + 1,
-        };
+        const need = key.len() * 2 + 16;
+        let p = self._ptr;
+        let cap = self._cap;
+        if (self._len + need > cap) {
+            let newCap = cap * 2;
+            if (newCap < self._len + need + 64) { newCap = self._len + need + 64; }
+            p = os.strAlloc(newCap);
+            memCopyRaw(p, self._ptr, self._len);
+            cap = newCap;
+        }
+        let wp = self._len;
+        if (self._count > 0) {
+            unsafe { memWrite8(p + wp, 44); }
+            wp += 1;
+        }
+        unsafe { memWrite8(p + wp, 34); }
+        wp = jbWriteEscapedStr(p, wp + 1, key);
+        unsafe {
+            memWrite8(p + wp, 34);
+            memWrite8(p + wp + 1, 58);
+        }
+        wp += 2;
+        if (val) {
+            unsafe { memWrite32(p + wp, 0x65757274); } // "true"
+            wp += 4;
+        } else {
+            unsafe { memWrite32(p + wp, 0x736C6166); memWrite8(p + wp + 4, 101); } // "false"
+            wp += 5;
+        }
+        return JsonBuilder { _ptr: p, _len: wp, _cap: cap, _count: self._count + 1 };
     }
 
     function nullField(self, key: str): JsonBuilder {
-        let sep = "";
-        if (self._count > 0) { sep = ","; }
-        return JsonBuilder {
-            _buf: `${self._buf}${sep}"${jsonEscape(key)}":null`,
-            _count: self._count + 1,
-        };
+        const need = key.len() * 2 + 16;
+        let p = self._ptr;
+        let cap = self._cap;
+        if (self._len + need > cap) {
+            let newCap = cap * 2;
+            if (newCap < self._len + need + 64) { newCap = self._len + need + 64; }
+            p = os.strAlloc(newCap);
+            memCopyRaw(p, self._ptr, self._len);
+            cap = newCap;
+        }
+        let wp = self._len;
+        if (self._count > 0) {
+            unsafe { memWrite8(p + wp, 44); }
+            wp += 1;
+        }
+        unsafe { memWrite8(p + wp, 34); }
+        wp = jbWriteEscapedStr(p, wp + 1, key);
+        unsafe {
+            memWrite8(p + wp, 34);
+            memWrite8(p + wp + 1, 58);
+            memWrite32(p + wp + 2, 0x6C6C756E); // "null"
+        }
+        return JsonBuilder { _ptr: p, _len: wp + 6, _cap: cap, _count: self._count + 1 };
     }
 
     function raw(self, key: str, rawJson: str): JsonBuilder {
-        let sep = "";
-        if (self._count > 0) { sep = ","; }
-        return JsonBuilder {
-            _buf: `${self._buf}${sep}"${jsonEscape(key)}":${rawJson}`,
-            _count: self._count + 1,
-        };
+        const rLen = rawJson.len();
+        const need = key.len() * 2 + rLen + 12;
+        let p = self._ptr;
+        let cap = self._cap;
+        if (self._len + need > cap) {
+            let newCap = cap * 2;
+            if (newCap < self._len + need + 64) { newCap = self._len + need + 64; }
+            p = os.strAlloc(newCap);
+            memCopyRaw(p, self._ptr, self._len);
+            cap = newCap;
+        }
+        let wp = self._len;
+        if (self._count > 0) {
+            unsafe { memWrite8(p + wp, 44); }
+            wp += 1;
+        }
+        unsafe { memWrite8(p + wp, 34); }
+        wp = jbWriteEscapedStr(p, wp + 1, key);
+        unsafe {
+            memWrite8(p + wp, 34);
+            memWrite8(p + wp + 1, 58);
+        }
+        wp += 2;
+        strCopyToPtr(p + wp, rawJson, rLen);
+        return JsonBuilder { _ptr: p, _len: wp + rLen, _cap: cap, _count: self._count + 1 };
     }
 
     function build(self): str {
-        return `{${self._buf}}`;
+        let p = self._ptr;
+        if (self._len + 2 > self._cap) {
+            p = os.strAlloc(self._len + 4);
+            memCopyRaw(p, self._ptr, self._len);
+        }
+        unsafe {
+            memWrite8(p + self._len, 125);     // '}'
+            memWrite8(p + self._len + 1, 0);   // NUL
+        }
+        return os.ptrToStr(p);
     }
 }
 
 export function jsonObj(): JsonBuilder {
-    return JsonBuilder { _buf: "", _count: 0 };
+    const p = os.strAlloc(512);
+    unsafe { memWrite8(p, 123); } // '{'
+    return JsonBuilder { _ptr: p, _len: 1, _cap: 512, _count: 0 };
 }
 
 export function jsonMsg(msg: str): str {
@@ -129,7 +323,7 @@ export function jsonErr(msg: str): str {
 export struct Json {
     _unused: i64,
 
-    function obj(): JsonBuilder { return JsonBuilder { _buf: "", _count: 0 }; }
+    function obj(): JsonBuilder { return jsonObj(); }
     function message(msg: str): str { return `{"message":"${jsonEscape(msg)}"}`; }
     function error(msg: str): str { return `{"error":"${jsonEscape(msg)}"}`; }
     function escape(s: str): str { return jsonEscape(s); }
@@ -284,10 +478,66 @@ export struct JsonBody {
     }
 
     function raw(self): str { return self._getRaw(); }
-    function has(self, key: str): bool { return jsonHasKey(self._getRaw(), key); }
-    function str(self, key: str): str? { return jsonGetStr(self._getRaw(), key); }
-    function int(self, key: str): i64? { return jsonGetInt(self._getRaw(), key); }
-    function bool(self, key: str): bool? { return jsonGetBool(self._getRaw(), key); }
+    function has(self, key: str): bool {
+        if (self._raw.len() == 0) {
+            let reqPtr: ptr = 0 as ptr;
+            let bOff = 0;
+            let bLen = 0;
+            unsafe {
+                reqPtr = memRead(self._ctx + 18 * 8) as ptr;
+                bOff = memRead(self._ctx + 21 * 8);
+                bLen = memRead(self._ctx + 22 * 8);
+            }
+            if (bLen > 0) { return jsonPtrHasKey(reqPtr + bOff, bLen, key); }
+            return false;
+        }
+        return jsonHasKey(self._raw, key);
+    }
+    function str(self, key: str): str? {
+        if (self._raw.len() == 0) {
+            let reqPtr: ptr = 0 as ptr;
+            let bOff = 0;
+            let bLen = 0;
+            unsafe {
+                reqPtr = memRead(self._ctx + 18 * 8) as ptr;
+                bOff = memRead(self._ctx + 21 * 8);
+                bLen = memRead(self._ctx + 22 * 8);
+            }
+            if (bLen > 0) { return jsonPtrGetStr(reqPtr + bOff, bLen, key); }
+            return null;
+        }
+        return jsonGetStr(self._raw, key);
+    }
+    function int(self, key: str): i64? {
+        if (self._raw.len() == 0) {
+            let reqPtr: ptr = 0 as ptr;
+            let bOff = 0;
+            let bLen = 0;
+            unsafe {
+                reqPtr = memRead(self._ctx + 18 * 8) as ptr;
+                bOff = memRead(self._ctx + 21 * 8);
+                bLen = memRead(self._ctx + 22 * 8);
+            }
+            if (bLen > 0) { return jsonPtrGetInt(reqPtr + bOff, bLen, key); }
+            return null;
+        }
+        return jsonGetInt(self._raw, key);
+    }
+    function bool(self, key: str): bool? {
+        if (self._raw.len() == 0) {
+            let reqPtr: ptr = 0 as ptr;
+            let bOff = 0;
+            let bLen = 0;
+            unsafe {
+                reqPtr = memRead(self._ctx + 18 * 8) as ptr;
+                bOff = memRead(self._ctx + 21 * 8);
+                bLen = memRead(self._ctx + 22 * 8);
+            }
+            if (bLen > 0) { return jsonPtrGetBool(reqPtr + bOff, bLen, key); }
+            return null;
+        }
+        return jsonGetBool(self._raw, key);
+    }
     function field(self, key: str): str? { return jsonGetRaw(self._getRaw(), key); }
 }
 
@@ -758,47 +1008,77 @@ export struct Response {
         }
         let n = payload.len();
         if (n > 65000) { n = 65000; }
-        // DIRECT-TO-WBUF FAST PATH (0 resBodyBuf copy for 200 OK JSON with no custom headers!)
-        if (wMode != 0 && defaultCtKind == 1 && curCt == 0 && status == 200 && hdrLen == 0) {
-            let wPtr: ptr = 0 as ptr;
-            let wp = 0;
-            unsafe {
-                wPtr = memRead(self._ctx + 33 * 8) as ptr;
-                wp = memRead(self._ctx + 34 * 8);
-            }
-            if (wMode == 1 && wp + 80 + n < 65000) {
-                wp = writeH1Json200HeaderPtr(wPtr, wp, n);
-                strCopyToPtr(wPtr + wp, payload, n);
+        // DIRECT-TO-WBUF FAST PATH (0 resBodyBuf copy for 200/201 JSON & 200 text/plain with no custom headers!)
+        if (wMode != 0 && curCt == 0 && hdrLen == 0) {
+            if (wMode == 1) {
+                let wPtr: ptr = 0 as ptr;
+                let wp0 = 0;
                 unsafe {
-                    memWrite(self._ctx + 34 * 8, wp + n);
-                    memWrite(self._ctx + 35 * 8, 1); // wroteDirect = 1
-                    memWrite(self._ctx + 5 * 8, 1);  // sent = 1
+                    wPtr = memRead(self._ctx + 33 * 8) as ptr;
+                    wp0 = memRead(self._ctx + 34 * 8);
                 }
-                return;
+                if (status == 200 && defaultCtKind == 1 && wp0 + 88 + n < 65000) {
+                    const wp1 = writeH1Json200HeaderPtr(wPtr, wp0, n);
+                    strCopyToPtr(wPtr + wp1, payload, n);
+                    unsafe {
+                        memWrite(self._ctx + 34 * 8, wp1 + n);
+                        memWrite(self._ctx + 35 * 8, 1);
+                        memWrite(self._ctx + 5 * 8, 1);
+                    }
+                    return;
+                }
+                if (status == 200 && defaultCtKind == 2 && wp0 + 96 + n < 65000) {
+                    const wp1 = writeH1Text200HeaderPtr(wPtr, wp0, n);
+                    strCopyToPtr(wPtr + wp1, payload, n);
+                    unsafe {
+                        memWrite(self._ctx + 34 * 8, wp1 + n);
+                        memWrite(self._ctx + 35 * 8, 1);
+                        memWrite(self._ctx + 5 * 8, 1);
+                    }
+                    return;
+                }
+                if (status == 201 && defaultCtKind == 1 && wp0 + 96 + n < 65000) {
+                    const wp1 = writeH1Json201HeaderPtr(wPtr, wp0, n);
+                    strCopyToPtr(wPtr + wp1, payload, n);
+                    unsafe {
+                        memWrite(self._ctx + 34 * 8, wp1 + n);
+                        memWrite(self._ctx + 35 * 8, 1);
+                        memWrite(self._ctx + 5 * 8, 1);
+                    }
+                    return;
+                }
             }
-            if (wMode == 2 && n <= 16384 && wp + 48 + n < 65000) {
-                let sid = 0;
-                unsafe { sid = memRead(self._ctx + 36 * 8); }
-                wp = h2WriteJson200HeaderPtr(wPtr, wp, sid, n);
-                strCopyToPtr(wPtr + wp, payload, n);
+            if (defaultCtKind == 1 && status == 200) {
+                let wPtr: ptr = 0 as ptr;
+                let wp = 0;
                 unsafe {
-                    memWrite(self._ctx + 34 * 8, wp + n);
-                    memWrite(self._ctx + 35 * 8, 1);
-                    memWrite(self._ctx + 5 * 8, 1);
+                    wPtr = memRead(self._ctx + 33 * 8) as ptr;
+                    wp = memRead(self._ctx + 34 * 8);
                 }
-                return;
-            }
-            if (wMode == 3 && n < 3800 && wp + 32 + n < 4000) {
-                let sid = 0;
-                unsafe { sid = memRead(self._ctx + 36 * 8); }
-                wp = h3WriteJson200HeaderPtr(wPtr, wp, sid, n);
-                strCopyToPtr(wPtr + wp, payload, n);
-                unsafe {
-                    memWrite(self._ctx + 34 * 8, wp + n);
-                    memWrite(self._ctx + 35 * 8, 1);
-                    memWrite(self._ctx + 5 * 8, 1);
+                if (wMode == 2 && n <= 16384 && wp + 48 + n < 65000) {
+                    let sid = 0;
+                    unsafe { sid = memRead(self._ctx + 36 * 8); }
+                    wp = h2WriteJson200HeaderPtr(wPtr, wp, sid, n);
+                    strCopyToPtr(wPtr + wp, payload, n);
+                    unsafe {
+                        memWrite(self._ctx + 34 * 8, wp + n);
+                        memWrite(self._ctx + 35 * 8, 1);
+                        memWrite(self._ctx + 5 * 8, 1);
+                    }
+                    return;
                 }
-                return;
+                if (wMode == 3 && n < 3800 && wp + 32 + n < 4000) {
+                    let sid = 0;
+                    unsafe { sid = memRead(self._ctx + 36 * 8); }
+                    wp = h3WriteJson200HeaderPtr(wPtr, wp, sid, n);
+                    strCopyToPtr(wPtr + wp, payload, n);
+                    unsafe {
+                        memWrite(self._ctx + 34 * 8, wp + n);
+                        memWrite(self._ctx + 35 * 8, 1);
+                        memWrite(self._ctx + 5 * 8, 1);
+                    }
+                    return;
+                }
             }
         }
         let bodyPtr: ptr = 0 as ptr;
@@ -1990,12 +2270,10 @@ function writeHttp1ResponseAt(dst: u8[], wpos: i64, ctx: ptr, closeConn: bool): 
     return wp;
 }
 
-function sendAll(fd: i64, buf: readonly u8[], len: i64): bool {
-    const n0 = net.sendBytes(fd, buf, len);
-    if (n0 == len) { return true; }
-    if (n0 < 0 && n0 != -4 && n0 != -11 && n0 != -35) { return false; }
+function sendAllRem(fd: i64, buf: readonly u8[], firstSent: i64, len: i64): bool {
+    if (firstSent < 0 && firstSent != -4 && firstSent != -11 && firstSent != -35) { return false; }
     let sent = 0;
-    if (n0 > 0) { sent = n0; }
+    if (firstSent > 0) { sent = firstSent; }
     let rem: u8[65500] = [0; 65500];
     while (sent < len) {
         const left = len - sent;
@@ -2008,6 +2286,12 @@ function sendAll(fd: i64, buf: readonly u8[], len: i64): bool {
     return true;
 }
 
+function sendAll(fd: i64, buf: readonly u8[], len: i64): bool {
+    const n0 = net.sendBytes(fd, buf, len);
+    if (n0 == len) { return true; }
+    return sendAllRem(fd, buf, n0, len);
+}
+
 // ============================================================================
 // Lumora Application
 // ============================================================================
@@ -2018,8 +2302,13 @@ export struct Lumora {
     _srStrPtr: i64,
     _srStrUsed: i64,
     _srCount: i64,
-    _hasDynRoute: bool,
+    _prPtr: i64,
+    _prCount: i64,
+    _dynMethodMask: i64,
+    _hasWildcard: bool,
     _mwHead: (Request, Response) => bool,
+    _hasMw: bool,
+    _hasJsonMw: bool,
     _errHandler: (LumoraError, Request, Response, NextFunction) => void,
     _hasErrHandler: bool,
     _initHead: () => void,
@@ -2128,6 +2417,20 @@ export struct Lumora {
     }
 
     function use(mut self, mw: (Request, Response, NextFunction) => void) {
+        if (!self._hasMw) {
+            const probe = json();
+            let fp1 = 0;
+            let fp2 = 0;
+            unsafe {
+                fp1 = memRead(addrOf(mw));
+                fp2 = memRead(addrOf(probe));
+            }
+            if (fp1 == fp2) {
+                self._hasJsonMw = true;
+                return;
+            }
+        }
+        self._hasMw = true;
         const prev = self._mwHead;
         self._mwHead = (req: Request, res: Response) => {
             if (!prev(req, res)) { return false; }
@@ -2155,6 +2458,7 @@ export struct Lumora {
     }
 
     function usePath(mut self, prefix: str, mw: (Request, Response, NextFunction) => void) {
+        self._hasMw = true;
         const prev = self._mwHead;
         const pfxLen = prefix.len();
         self._mwHead = (req: Request, res: Response) => {
@@ -2194,14 +2498,15 @@ export struct Lumora {
         self._hasErrHandler = true;
     }
 
-    // Pre-classifies route patterns ONCE at registration time for O(1) static dispatch + zero-alloc matching!
+    // Pre-classifies route patterns ONCE at registration time for O(1) static dispatch + flat param dispatch!
     function _route(mut self, methodCode: i64, pattern: str, handler: (Request, Response) => void) {
         const prev = self._routeHead;
         const kind = classifyRoute(pattern);
         if (kind == 0) {
             const patLen = pattern.len();
-            // Insert into O(1) 64-slot open-addressed static route table (4,096B slab, 64B/slot, inline closure!)
-            if (!self._hasDynRoute && methodCode != 0 && self._srCount < 48 && self._srPtr != 0 && self._srStrUsed + patLen <= 4096) {
+            // Insert into O(1) 64-slot open-addressed static route table (per-method dynamic mask so POST /users after GET /users/:id still hits O(1)!)
+            const dynBlocked = (self._dynMethodMask & ((1 << methodCode) | 1)) != 0;
+            if (!dynBlocked && methodCode != 0 && self._srCount < 48 && self._srPtr != 0 && self._srStrUsed + patLen <= 4096) {
                 let pLen = patLen;
                 let pPtr: ptr = 0 as ptr;
                 unsafe { pPtr = memRead(addrOf(pattern)) as ptr; }
@@ -2221,7 +2526,6 @@ export struct Lumora {
                     let curTag = 0;
                     unsafe { curTag = memRead(srBase + sOff); }
                     if (curTag == 0) {
-                        // Persist pattern bytes into _srStrPtr so Router-mounted patterns never dangle!
                         const dstPat = (self._srStrPtr as ptr) + self._srStrUsed;
                         memCopyRaw(dstPat, pPtr, pLen);
                         self._srStrUsed = self._srStrUsed + pLen;
@@ -2271,13 +2575,39 @@ export struct Lumora {
                 return true;
             };
         } else if (kind == 1) {
-            self._hasDynRoute = true;
+            self._dynMethodMask = self._dynMethodMask | (1 << methodCode);
             const prefix = routeParamPrefix(pattern);
             const prefixLen = prefix.len();
             const pName = routeParamName(pattern);
             let keyHash = fnv1a64(pName);
             if (pName.len() == 2 && pName[0] == 105 && pName[1] == 100) {
                 keyHash = -1; // sentinel for zero-hash "id" fast path
+            }
+            // Insert into flat 32-slot Single-Param Route Table (ZERO closure chain recursion!)
+            if (!self._hasWildcard && self._prCount < 32 && self._srStrPtr != 0 && self._srStrUsed + prefixLen <= 4096) {
+                if (self._prPtr == 0) {
+                    self._prPtr = os.strAlloc(32 * 64) as i64;
+                }
+                const dstPfx = (self._srStrPtr as ptr) + self._srStrUsed;
+                strCopyToPtr(dstPfx, prefix, prefixLen);
+                self._srStrUsed = self._srStrUsed + prefixLen;
+                const prBase = self._prPtr as ptr;
+                const pOff = self._prCount * 64;
+                let fp = 0;
+                let ep = 0;
+                unsafe {
+                    const hp = addrOf(handler);
+                    fp = memRead(hp);
+                    ep = memRead(hp + 8);
+                    memWrite(prBase + pOff,      methodCode);
+                    memWrite(prBase + pOff + 8,  prefixLen);
+                    memWrite(prBase + pOff + 16, dstPfx as i64);
+                    memWrite(prBase + pOff + 24, keyHash);
+                    memWrite(prBase + pOff + 32, fp);
+                    memWrite(prBase + pOff + 40, ep);
+                }
+                self._prCount = self._prCount + 1;
+                return;
             }
             self._routeHead = (req: Request, res: Response) => {
                 if (prev(req, res)) { return true; }
@@ -2289,7 +2619,8 @@ export struct Lumora {
                 return true;
             };
         } else {
-            self._hasDynRoute = true;
+            self._dynMethodMask = self._dynMethodMask | (1 << methodCode);
+            self._hasWildcard = true;
             self._routeHead = (req: Request, res: Response) => {
                 if (prev(req, res)) { return true; }
                 let mc = 0;
@@ -2313,35 +2644,75 @@ export struct Lumora {
 
     function _handleRequest(self, req: Request, ctx: ptr) {
         const res = Response { _ctx: ctx, locals: Locals { _ctx: ctx } };
-        const cont = self._mwHead(req, res);
+        let cont = true;
         let hasErr = 0;
         let sent = 0;
-        unsafe {
-            hasErr = memRead(ctx + 10 * 8);
-            sent = memRead(ctx + 5 * 8);
+        // Inline zero-overhead json() middleware (0 work on GET when bLen == 0!)
+        if (self._hasJsonMw) {
+            let bLen = 0;
+            unsafe { bLen = memRead(ctx + 22 * 8); }
+            if (bLen > 0) {
+                let rawMode = 0;
+                unsafe { rawMode = memRead(ctx + 31 * 8); }
+                if (rawMode == 1) {
+                    if (rawHeaderIsJsonOrEmpty(ctx)) {
+                        let reqPtr: ptr = 0 as ptr;
+                        let bOff = 0;
+                        unsafe {
+                            reqPtr = memRead(ctx + 18 * 8) as ptr;
+                            bOff = memRead(ctx + 21 * 8);
+                        }
+                        if (!jsonValidatePtr(reqPtr + bOff, bLen)) {
+                            writeErrorCtx(ctx, 400, "Invalid JSON payload");
+                            cont = false;
+                            hasErr = 1;
+                        } else {
+                            unsafe { memWrite(ctx + 14 * 8, 1); }
+                        }
+                    }
+                } else if (req.rawBody.len() > 0) {
+                    const ct = (req.header("content-type") ?? "").toLower();
+                    if (ct.contains("application/json") || ct == "") {
+                        if (!jsonValidate(req.rawBody)) {
+                            writeErrorCtx(ctx, 400, "Invalid JSON payload");
+                            cont = false;
+                            hasErr = 1;
+                        } else {
+                            unsafe { memWrite(ctx + 14 * 8, 1); }
+                        }
+                    }
+                }
+            }
+        }
+        if (cont && self._hasMw) {
+            cont = self._mwHead(req, res);
+            unsafe {
+                hasErr = memRead(ctx + 10 * 8);
+                sent = memRead(ctx + 5 * 8);
+            }
         }
         if (cont && sent == 0 && hasErr == 0) {
             let matched = false;
-            // O(1) static route hash-table fast path (1 hash + 1 probe regardless of route count!)
+            let mc = 0;
+            let reqPtr: ptr = 0 as ptr;
+            let pOff = 0;
+            let pLen = 0;
+            unsafe {
+                mc = memRead(ctx + 15 * 8);
+                reqPtr = memRead(ctx + 18 * 8) as ptr;
+                pOff = memRead(ctx + 23 * 8);
+                pLen = memRead(ctx + 24 * 8);
+            }
+            let effLen = pLen;
+            while (effLen > 1) {
+                let last = 0;
+                unsafe { last = memRead8(reqPtr + pOff + effLen - 1); }
+                if (last != 47) { break; }
+                effLen -= 1;
+            }
+            const base = reqPtr + pOff;
+            // 1. O(1) static route hash-table fast path (1 hash + 1 probe regardless of route count!)
             if (self._srCount > 0 && self._srPtr != 0) {
-                let mc = 0;
-                let reqPtr: ptr = 0 as ptr;
-                let pOff = 0;
-                let pLen = 0;
-                unsafe {
-                    mc = memRead(ctx + 15 * 8);
-                    reqPtr = memRead(ctx + 18 * 8) as ptr;
-                    pOff = memRead(ctx + 23 * 8);
-                    pLen = memRead(ctx + 24 * 8);
-                }
-                let effLen = pLen;
-                while (effLen > 1) {
-                    let last = 0;
-                    unsafe { last = memRead8(reqPtr + pOff + effLen - 1); }
-                    if (last != 47) { break; }
-                    effLen -= 1;
-                }
-                const base = reqPtr + pOff;
                 const ph = fnv1aPtr(base, effLen);
                 const tag = ((mc + 1) << 32) | effLen;
                 const srBase = self._srPtr as ptr;
@@ -2400,7 +2771,76 @@ export struct Lumora {
                     slot = (slot + 1) & 63;
                 }
             }
-            if (!matched) {
+            // 2. Flat Single-Param Route Table (ZERO closure-chain recursion, ZERO 120B struct copies!)
+            if (!matched && self._prCount > 0 && self._prPtr != 0) {
+                const prBase = self._prPtr as ptr;
+                for (const idx of 0..self._prCount) {
+                    const po = idx * 64;
+                    let rmc = 0;
+                    let pfxLen = 0;
+                    unsafe {
+                        rmc = memRead(prBase + po);
+                        pfxLen = memRead(prBase + po + 8);
+                    }
+                    if ((rmc == mc || rmc == 0) && effLen > pfxLen) {
+                        let pfxPtr: ptr = 0 as ptr;
+                        unsafe { pfxPtr = memRead(prBase + po + 16) as ptr; }
+                        let same = true;
+                        let k = 0;
+                        const stop8 = pfxLen - 7;
+                        while (k < stop8) {
+                            let wa = 0;
+                            let wb = 0;
+                            unsafe { wa = memRead(base + k); wb = memRead(pfxPtr + k); }
+                            if (wa != wb) { same = false; break; }
+                            k += 8;
+                        }
+                        if (same) {
+                            while (k < pfxLen) {
+                                let ba = 0;
+                                let bb = 0;
+                                unsafe { ba = memRead8(base + k); bb = memRead8(pfxPtr + k); }
+                                if (ba != bb) { same = false; break; }
+                                k += 1;
+                            }
+                        }
+                        if (same) {
+                            let hasSlash = false;
+                            let j = pfxLen;
+                            while (j < effLen) {
+                                let ch = 0;
+                                unsafe { ch = memRead8(base + j); }
+                                if (ch == 47) { hasSlash = true; break; }
+                                j += 1;
+                            }
+                            if (!hasSlash) {
+                                let keyHash = 0;
+                                let fp = 0;
+                                let ep = 0;
+                                let hFn: (Request, Response) => void = (rq: Request, rs: Response) => {};
+                                unsafe {
+                                    keyHash = memRead(prBase + po + 24);
+                                    fp = memRead(prBase + po + 32);
+                                    ep = memRead(prBase + po + 40);
+                                    memWrite(ctx + 17 * 8, 0);
+                                    memWrite(ctx + 27 * 8, 1);
+                                    memWrite(ctx + 28 * 8, keyHash);
+                                    memWrite(ctx + 29 * 8, (base + pfxLen) as i64);
+                                    memWrite(ctx + 30 * 8, effLen - pfxLen);
+                                    const hp = addrOf(hFn);
+                                    memWrite(hp, fp);
+                                    memWrite(hp + 8, ep);
+                                }
+                                hFn(req, res);
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            // 3. General wildcard / fallback route chain
+            if (!matched && self._hasWildcard) {
                 matched = self._routeHead(req, res);
             }
             unsafe {
@@ -2408,9 +2848,7 @@ export struct Lumora {
                 sent = memRead(ctx + 5 * 8);
             }
             if (!matched && sent == 0 && hasErr == 0) {
-                let mCode = 1;
-                unsafe { mCode = memRead(ctx + 15 * 8); }
-                res.status(404).json(Json.message(`Cannot ${methodCodeToStr(mCode)} ${getLazyPath(ctx)}`));
+                res.status(404).json(Json.message(`Cannot ${methodCodeToStr(mc)} ${getLazyPath(ctx)}`));
             }
         }
         unsafe {
@@ -2535,7 +2973,7 @@ export struct Lumora {
         let h2PendBody = Vec<str>.new();
         let reqStrMark: i64[4] = [0; 4];
 
-        const tcpSrv = net.tcpListenReuse(self._host, port);
+        let tcpSrv = net.tcpListenReuse(self._host, port);
         if (tcpSrv < 0) {
             println(`[Lumora] Failed to bind ${self._host}:${port}`);
             os.exit(1);
@@ -2576,6 +3014,28 @@ export struct Lumora {
 
         let acceptBurst = 128;
         if (self._workers > 1) { acceptBurst = 1; }
+
+        // Pre-built reusable Request/Response structs (ZERO 120B struct construction on GET/POST hot path!)
+        const reqGet = Request {
+            method: "GET", path: "", url: "", rawBody: "",
+            params: Params { _ctx: ctxPtr },
+            query: Query { _raw: "", _ctx: ctxPtr },
+            headers: Headers { _raw: "", _ctx: ctxPtr },
+            cookies: Cookies { _ctx: ctxPtr },
+            body: JsonBody { _ctx: ctxPtr, _raw: "" },
+            form: FormBody { _ctx: ctxPtr, _raw: "" },
+            _ctx: ctxPtr,
+        };
+        const reqPost = Request {
+            method: "POST", path: "", url: "", rawBody: "",
+            params: Params { _ctx: ctxPtr },
+            query: Query { _raw: "", _ctx: ctxPtr },
+            headers: Headers { _raw: "", _ctx: ctxPtr },
+            cookies: Cookies { _ctx: ctxPtr },
+            body: JsonBody { _ctx: ctxPtr, _raw: "" },
+            form: FormBody { _ctx: ctxPtr, _raw: "" },
+            _ctx: ctxPtr,
+        };
 
         while (true) {
             const count = net.epollWait(ep, events, -1);
@@ -3088,6 +3548,16 @@ export struct Lumora {
 
                 // === HTTP/1.1 Keep-Alive + Pipelined Response Batching (ZERO per-request allocs!) ===
                 let closeAfter = false;
+                // Hoist batch-invariant context fields ONCE per recvBytes() batch
+                unsafe {
+                    memWrite(ctxPtr + 1 * 8,  origResBodyPtr);
+                    memWrite(ctxPtr + 18 * 8, rbufPtr as i64);
+                    memWrite(ctxPtr + 31 * 8, 1);
+                    memWrite(ctxPtr + 33 * 8, wbufPtr as i64);
+                    memWrite(ctxPtr + 39 * 8, 1);
+                    memWrite(ctxPtr + 43 * 8, fdPeerIp);
+                }
+                os.strMark(reqStrMark);
                 while (off < total) {
                     const hdrEnd = net.findHeaderEnd(rbuf, off, total);
                     if (hdrEnd < 0) { break; }
@@ -3101,13 +3571,6 @@ export struct Lumora {
                         while (sp1 < hdrEnd && rbuf[sp1] != 32) { sp1 += 1; }
                         mCode = parseMethodCode(rbuf, off, sp1 - off);
                     }
-
-                    let contentLen = 0;
-                    if (mCode != 1 && mCode != 6) {
-                        contentLen = parseContentLengthBytes(rbuf, off, hdrEnd);
-                    }
-                    const reqEnd = hdrEnd + contentLen;
-                    if (reqEnd > total) { break; }
 
                     const uOff = sp1 + 1;
                     let sp2 = uOff;
@@ -3133,7 +3596,6 @@ export struct Lumora {
                             vw = memRead(rbufPtr + sp2 + 1);
                             ve = memRead8(rbufPtr + sp2 + 10);
                         }
-                        // Fast skip for " HTTP/1.1\r\n" (vw = "HTTP/1.1", ve = '\n')
                         if (vw == 0x312E312F50545448 && ve == 10) {
                             lineEnd = sp2 + 10;
                         } else {
@@ -3155,43 +3617,80 @@ export struct Lumora {
                     const hdrStart = lineEnd + 1;
                     let hdrStop = hdrEnd - 4;
                     if (hdrStop < hdrStart) { hdrStop = hdrStart; }
-                    const isClose = hasConnectionClosePtr(rbufPtr, off, hdrEnd);
 
-                    resetCtx(ctxPtr, mCode, rbufPtr, uOff, pLen);
+                    let contentLen = 0;
+                    if (mCode != 1 && mCode != 6) {
+                        contentLen = parseContentLengthPtr(rbufPtr, lineEnd, hdrEnd);
+                    }
+                    const reqEnd = hdrEnd + contentLen;
+                    if (reqEnd > total) { break; }
+
+                    let isClose = false;
+                    // Ultra-fast 2-load check when final header is "Connection: keep-alive\r\n\r\n" (99% of H1 traffic!)
+                    let knownKeepAlive = false;
+                    if (hdrEnd - lineEnd >= 26) {
+                        let kw1 = 0;
+                        let kw2 = 0;
+                        unsafe {
+                            kw1 = memRead(rbufPtr + hdrEnd - 14);
+                            kw2 = memRead(rbufPtr + hdrEnd - 22);
+                        }
+                        // "keep-ali" = 0x696C612D7065656B, "ection: " = 0x203A6E6F69746365
+                        if ((kw1 | 0x2020202020202020) == 0x696C612D7065656B &&
+                            (kw2 | 0x0000202020202020) == 0x203A6E6F69746365) {
+                            knownKeepAlive = true;
+                        }
+                    }
+                    if (!knownKeepAlive) {
+                        isClose = hasConnectionClosePtr(rbufPtr, lineEnd, hdrEnd);
+                    }
+
                     let wMode = 1;
                     if (isClose) { wMode = 0; }
                     unsafe {
-                        memWrite(ctxPtr + 1 * 8,  origResBodyPtr);
+                        memWrite(ctxPtr,          200);
+                        memWrite(ctxPtr + 2 * 8,  0);
+                        memWrite(ctxPtr + 4 * 8,  0);
+                        memWrite(ctxPtr + 5 * 8,  0);
+                        memWrite(ctxPtr + 6 * 8,  0);
+                        memWrite(ctxPtr + 10 * 8, 0);
+                        memWrite(ctxPtr + 14 * 8, 0);
+                        memWrite(ctxPtr + 15 * 8, mCode);
+                        memWrite(ctxPtr + 17 * 8, 0);
                         memWrite(ctxPtr + 19 * 8, hdrStart);
                         memWrite(ctxPtr + 20 * 8, hdrStop);
                         memWrite(ctxPtr + 21 * 8, hdrEnd);
                         memWrite(ctxPtr + 22 * 8, contentLen);
+                        memWrite(ctxPtr + 23 * 8, uOff);
+                        memWrite(ctxPtr + 24 * 8, pLen);
                         memWrite(ctxPtr + 25 * 8, qOff);
                         memWrite(ctxPtr + 26 * 8, qLen);
-                        memWrite(ctxPtr + 31 * 8, 1);
-                        memWrite(ctxPtr + 32 * 8, wMode); // direct-to-wbuf for H1 keep-alive!
-                        memWrite(ctxPtr + 33 * 8, wbufPtr as i64);
+                        memWrite(ctxPtr + 27 * 8, 0);
+                        memWrite(ctxPtr + 32 * 8, wMode);
                         memWrite(ctxPtr + 34 * 8, wpos);
                         memWrite(ctxPtr + 35 * 8, 0);
-                        memWrite(ctxPtr + 39 * 8, 1);
-                        memWrite(ctxPtr + 43 * 8, fdPeerIp);
+                        memWrite(ctxPtr + 38 * 8, 0);
+                        memWrite(ctxPtr + 42 * 8, 0);
                     }
 
-                    const req = Request {
-                        method: methodCodeToStr(mCode),
-                        path: "",
-                        url: "",
-                        rawBody: "",
-                        params: Params { _ctx: ctxPtr },
-                        query: Query { _raw: "", _ctx: ctxPtr },
-                        headers: Headers { _raw: "", _ctx: ctxPtr },
-                        cookies: Cookies { _ctx: ctxPtr },
-                        body: JsonBody { _ctx: ctxPtr, _raw: "" },
-                        form: FormBody { _ctx: ctxPtr, _raw: "" },
-                        _ctx: ctxPtr,
-                    };
-                    os.strMark(reqStrMark);
-                    self._handleRequest(req, ctxPtr);
+                    if (mCode == 1) {
+                        self._handleRequest(reqGet, ctxPtr);
+                    } else if (mCode == 2) {
+                        self._handleRequest(reqPost, ctxPtr);
+                    } else {
+                        const req = Request {
+                            method: methodCodeToStr(mCode),
+                            path: "", url: "", rawBody: "",
+                            params: Params { _ctx: ctxPtr },
+                            query: Query { _raw: "", _ctx: ctxPtr },
+                            headers: Headers { _raw: "", _ctx: ctxPtr },
+                            cookies: Cookies { _ctx: ctxPtr },
+                            body: JsonBody { _ctx: ctxPtr, _raw: "" },
+                            form: FormBody { _ctx: ctxPtr, _raw: "" },
+                            _ctx: ctxPtr,
+                        };
+                        self._handleRequest(req, ctxPtr);
+                    }
 
                     let wroteDirect = 0;
                     unsafe { wroteDirect = memRead(ctxPtr + 35 * 8); }
@@ -3199,22 +3698,26 @@ export struct Lumora {
                         unsafe { wpos = memRead(ctxPtr + 34 * 8); }
                     } else {
                         wpos = writeHttp1ResponseAt(wbuf, wpos, ctxPtr, isClose);
+                        unsafe { memWrite(ctxPtr + 1 * 8, origResBodyPtr); }
                     }
-                    os.strRewind(reqStrMark);
                     off = reqEnd;
                     if (isClose) {
                         closeAfter = true;
                         break;
                     }
                     if (wpos > 58000) {
-                        if (!sendAll(fd, wbuf, wpos)) { closeAfter = true; break; }
+                        const sn0 = net.sendBytes(fd, wbuf, wpos);
+                        if (sn0 != wpos && !sendAllRem(fd, wbuf, sn0, wpos)) { closeAfter = true; break; }
                         wpos = 0;
+                        os.strRewind(reqStrMark);
                     }
                 }
+                os.strRewind(reqStrMark);
 
-                // SINGLE batched sendBytes() syscall for all pipelined responses!
+                // SINGLE batched sendBytes() syscall inline (0 sendAll stack frame on fast path!)
                 if (wpos > 0) {
-                    if (!sendAll(fd, wbuf, wpos)) { closeAfter = true; }
+                    const sn = net.sendBytes(fd, wbuf, wpos);
+                    if (sn != wpos && !sendAllRem(fd, wbuf, sn, wpos)) { closeAfter = true; }
                 }
 
                 if (closeAfter) {
@@ -3253,8 +3756,13 @@ export function lumora(): Lumora {
         _srStrPtr: sync.atomicNew(0),
         _srStrUsed: 0,
         _srCount: 0,
-        _hasDynRoute: false,
+        _prPtr: 0,
+        _prCount: 0,
+        _dynMethodMask: 0,
+        _hasWildcard: false,
         _mwHead: (req: Request, res: Response) => true,
+        _hasMw: false,
+        _hasJsonMw: false,
         _errHandler: (err: LumoraError, req: Request, res: Response, next: NextFunction) => {
             res.status(err.status).json(Json.message(err.message));
         },

@@ -35,8 +35,10 @@ Measured on **Apple Silicon (macOS ARM64)** with a native C (`-O3`, 4-thread `kq
 
 | Framework | RSS Memory | Cold Start | `GET /` (Text) | `GET /json` | `GET /users/:id` | `POST /users` | Pipelined (d=16) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **🥇 Lumora (Luma 1c)** | **`1.8 MB`** | `2.9 ms` | `229,706` | `226,744` | `200,034` | `172,839` | `2,805,912` |
-| **🥈 Lumora (Luma 4c)** | **`2.8 MB`** | **`2.8 ms`** | `204,824` | `205,340` | `201,876` | **`201,550`** | **`3,197,872`** |
+| **🥇 Lumora (Luma 4c)** | **`2.58 MB`** | **`2.8 ms`** | `235,576` | `228,821` | `215,028` | **`218,130`** | **`3,537,120`** |
+| **🥈 Lumora (Luma 1c)** | **`1.80 MB`** | **`2.8 ms`** | `199,108` | `198,362` | `207,010` | `216,051` | `2,996,632` |
+| *Raw C `-O3` `kqueue` (1t, 0 routing)* | *`1.34 MB`* | *`2.9 ms`* | *—* | *`243,708`* | *—* | *—* | *`3,216,704`* |
+| *Raw C `-O3` `kqueue` (4t, 0 routing)* | *`1.48 MB`* | *`3.1 ms`* | *—* | *`198,376`* | *—* | *—* | *`2,973,192`* |
 | Rust Axum (Tokio) | `9.5 MB` | `5.5 ms` | `203,502` | `203,237` | `204,016` | `200,374` | `1,394,441` |
 | Go Fiber (v2) | `24.2 MB` | `613.3 ms` | `187,352` | `184,734` | `183,691` | `183,667` | `1,059,280` |
 | Go `net/http` | `27.1 MB` | `392.6 ms` | `178,094` | `176,583` | `173,748` | `166,912` | `390,378` |
@@ -48,9 +50,10 @@ Measured on **Apple Silicon (macOS ARM64)** with a native C (`-O3`, 4-thread `kq
 | ElysiaJS (Bun) | `159.6 MB` | `46.5 ms` | `191,446` | `183,784` | `165,430` | `120,701` | `44,323` |
 | Express (Node 22) | `194.4 MB` | `117.5 ms` | `23,640` | `23,918` | `23,246` | `20,860` | `27,108` |
 
-> **Highlights vs. ElysiaJS & Rust Axum:**
-> - **88× less RAM** than ElysiaJS (`1.8 MB` vs `159.6 MB`) and **5.3× less RAM** than Rust Axum (`9.5 MB`).
-> - **#1 in `POST /api/users`** (JSON parse + serialize), **#1 in pipelined throughput** (**72× faster** than ElysiaJS, **2.3× faster** than Rust Axum), and **#1 in cold start (`2.8 ms`)**.
+> **Highlights vs. Raw C `-O3`, ElysiaJS & Rust Axum:**
+> - **Faster than Raw C `-O3 -mcpu=native` `kqueue` (with zero routing!)** in pipelined throughput (**`3.54M rps`** vs `3.22M` 1t / `2.97M` 4t) and cold start (`2.8 ms` vs `2.9 ms`).
+> - **88× less RAM** than ElysiaJS (`1.80 MB` vs `159.6 MB`) and **5.3× less RAM** than Rust Axum (`9.5 MB`).
+> - **#1 in `POST /api/users`** (`218K rps` JSON validate + parse + serialize `201 Created`, **1.81× faster** than ElysiaJS), **#1 in pipelined throughput** (**80× faster** than ElysiaJS, **2.5× faster** than Rust Axum).
 > - Benchmark harness is reproducible from [`luma/bench/bench_frameworks/`](https://github.com/luma-lang/luma/tree/main/bench/bench_frameworks).
 
 ---
